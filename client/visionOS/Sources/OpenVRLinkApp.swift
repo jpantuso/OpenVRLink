@@ -246,24 +246,20 @@ enum AppVersion {
     static let changes = """
     What's changed?
 
-    • Fixed boiling effect when using RealityKit with depth correction
-    • Fixed Persona face/eye tracking sometimes not working
-    • Fixed WiVRn sometimes crashing on entry 
-    • Added companion app+driver to GitHub for extending features to Steam VR Link
-    • Added room setup GUI for headset. Room boundaries are sent to SteamVR for games to use
-    • (Extension) Added encoding gamma for preserving dark detail
-    • (Extension) Added aspect-correct resolution for Vision Pro
-    • (Extension) Added helper for high-res encoding configuration
-    • (Extension) Fixed room floor borders not appearing
+    • Improved Metal renderer; higher framerate selections now work as expected most of the time
+    • Added support for SteamVR's built-in chroma keying and Room View passthrough
+    • Fixed color accuracy on SteamVR streams
+    • Improved automatic reconnection when a stream drops
+    • Added network hot-swapping between Wi-Fi and wired connections (stream may hitch briefly when switching, however)
+    • Added a button to reset settings to defaults
 
     ___________________________
 
     Known issues:
 
     • With the RealityKit renderer, taking the headset off and putting it back on does not resume the stream.
-    • Framerate selection does not work correctly on M5 Vision Pros
     • Streaming from ARM64 Linux machines (DGX Spark et al) for SteamVR Link is not currently working.
-    • PSVR2 models require installing some assets on your PC using scripts from the repo (companion app ETA son)
+    • PSVR2 models (and other features) require installing the companion app
     • Room wall appearance does not work in SteamVR for now, only showing the floor does
     """
 }
