@@ -63,6 +63,10 @@ export ANDROID_NDK_HOME
 
 version=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['version'])" "$client/../version.json")
 build=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['build'])" "$client/../version.json")
+# Android refuses an update whose versionCode is lower than the installed one, and the build number starts
+# over with each version, so the code carries both: 0.3.0 build 1 is 30001 (two digits each for minor, patch
+# and build). `App.setUp` takes the build number back out of it.
+code=$(python3 -c "import sys; a, b, c = (int(n) for n in sys.argv[1].split('.')); print((a * 10000 + b * 100 + c) * 100 + int(sys.argv[2]))" "$version" "$build")
 
 echo "== building for $triple with $("$swift" --version 2>&1 | head -1)"
 scratch="$client/.build-android"
@@ -119,7 +123,7 @@ unzip -q -o -j "$loader" "jni/$abi/libopenxr_loader.so" -d "$libs"
 min_sdk=$api
 launcher='<category android:name="android.intent.category.LAUNCHER" \/>'
 if [ -n "$flat" ]; then immersive_launcher=""; drop_flat=""; else immersive_launcher=$launcher; drop_flat='/@FLAT_ONLY_BEGIN@/,/@FLAT_ONLY_END@/d'; fi
-sed -e "s/@PACKAGE@/$package/g" -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$build/g" -e "s/@MIN_SDK@/$min_sdk/g" \
+sed -e "s/@PACKAGE@/$package/g" -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$code/g" -e "s/@MIN_SDK@/$min_sdk/g" \
     -e "s/@IMMERSIVE_LAUNCHER@/$immersive_launcher/" -e "$drop_flat" \
     "$here/AndroidManifest.xml" > "$out/AndroidManifest.xml"
 
@@ -138,7 +142,7 @@ keystore=${OPENVRLINK_KEYSTORE:-$HOME/.android/debug.keystore}
 pass=${OPENVRLINK_KEYSTORE_PASS:-android}
 "$tools/apksigner" sign --ks "$keystore" --ks-pass "pass:$pass" --out "$out/OpenVRLink.apk" "$aligned"
 rm -f "$unsigned" "$aligned" "$out/OpenVRLink.apk.idsig"
-echo "== $out/OpenVRLink.apk ($(du -h "$out/OpenVRLink.apk" | cut -f1)): $package $version-$build"
+echo "== $out/OpenVRLink.apk ($(du -h "$out/OpenVRLink.apk" | cut -f1)): $package $version-$build (versionCode $code)"
 for library in "$libs"/*.so; do printf '   %9d %s\n' "$(wc -c < "$library")" "$(basename "$library")"; done
 
 if [ -n "$install" ]; then

@@ -85,6 +85,8 @@ void igFontScale(float scale);
 void igText(const char *text);
 void igTextDim(const char *text);
 void igTextWrapped(const char *text);
+/// A bullet followed by wrapped text.
+void igBulletWrapped(const char *text);
 void igSeparatorText(const char *text);
 bool igButton(const char *label, float width, float height);
 bool igCheckbox(const char *label, bool *value);

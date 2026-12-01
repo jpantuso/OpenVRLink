@@ -37,6 +37,14 @@ decoded row:
 | 1 "2x2" | u 1/2..1, v 0..1/2 | u 0..1/2, v 0..1/2 | u 1/2..1, v 1/2..1 | u 0..1/2, v 1/2..1 |
 | 2 | not drawn | v 0..1/2 | not drawn | v 1/2..1 |
 
+The host logs its choice when the stream starts (`driver_vrlink.txt`,
+**captured** on an NVIDIA host): `Stream views 1152x1152, outer 1152x1152
+(target square view size 1152, aspect ratio 1.00), atlas 1152x4608, mode 0`.
+A Quest Pro user with an AMD host GPU reported a picture that matches mode 1
+drawn as mode 0 (base and foveal tile side by side in each layer); what makes
+the host pick mode 1 was not traced. OpenVRLink applies the same rule as
+`vrlink` (`FrameMetadata.arrangement`) and logs the arrangement it found.
+
 **captured** (`vr3`): metadata reports `atlas 1536 x 6144, tile 1536 x 1536` on
 all 8,631 descriptors (4,260 frames), the SPS specifies `1536 x 6144`, and
 every access unit contains four slices. Mode 0 is used throughout, ordered from

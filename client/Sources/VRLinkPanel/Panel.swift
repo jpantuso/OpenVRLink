@@ -35,6 +35,9 @@ public final class Panel {
     public var scroll: Float = 0
     /// Action invoked when the top-right close button (`X`) is pressed; when `nil`, the close button is hidden.
     public var onClose: (() -> Void)?
+    /// Heading of the release notes while they are on screen in place of the tabs.
+    private var notesHeading: String?
+    private var notesPlatform = ReleaseNotes.Platform.android
     /// Scroll speed in wheel steps per second at full thumbstick deflection.
     private static let scrollRate: Float = 4
     /// Whether to draw a cursor dot at `pointer` (enabled for ray pointers, disabled for direct touch).
@@ -96,6 +99,17 @@ public final class Panel {
     }
 
     deinit { igDestroy() }
+
+    /// Shows the release notes in place of the tabs until dismissed, if `version` is not the one they were
+    /// last shown for. Call once at startup with the running app's version.
+    public func showReleaseNotes(for version: String, on platform: ReleaseNotes.Platform) {
+        var remembered = model.remembered
+        guard remembered.notesSeenFor != version else { return }
+        remembered.notesSeenFor = version
+        model.remembered = remembered
+        notesPlatform = platform
+        notesHeading = "OpenVRLink v" + version
+    }
 
     /// Runs one ImGui frame for the current `model` state and `pointer`, re-rasterizing `picture` only when
     /// the draw lists change. Returns `true` if `picture` was updated.
@@ -164,6 +178,12 @@ public final class Panel {
     private func layout() {
         let state = model.state
         igBeginPanel("OpenVRLink")
+        // The notes give way to a stream that is already under way or needs an answer.
+        if let notesHeading, state.phase == .choosing, !state.askingForPin {
+            releaseNotes(notesHeading)
+            igEnd()
+            return
+        }
         igFontScale(1.5)
         igText("OpenVRLink")
         igFontScale(1)
@@ -199,6 +219,30 @@ public final class Panel {
             igEndTabBar()
         }
         igEnd()
+    }
+
+    private func releaseNotes(_ heading: String) {
+        igFontScale(1.5)
+        igText(heading)
+        igFontScale(1)
+        igSpacing()
+        igBeginChild("notes", 0, igAvailableHeight() - 100 * unit, false)
+        igText(ReleaseNotes.changesTitle)
+        igSpacing()
+        for note in ReleaseNotes.changes(on: notesPlatform) { igBulletWrapped(note) }
+        let issues = ReleaseNotes.knownIssues(on: notesPlatform)
+        if !issues.isEmpty {
+            igSpacing()
+            igSeparator()
+            igSpacing()
+            igText(ReleaseNotes.knownIssuesTitle)
+            igSpacing()
+            for note in issues { igBulletWrapped(note) }
+        }
+        igEndChild()
+        igSpacing()
+        igCursorX((Float(width) - 260 * unit) / 2)
+        if igButton("Dismiss", 260 * unit, 64 * unit) { notesHeading = nil }
     }
 
     private func centered(_ text: String, dim: Bool = false) {

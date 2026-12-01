@@ -144,6 +144,16 @@ struct Java {
         }
         return text(calls.GetObjectField(env, target, field))
     }
+
+    func intField(_ target: jobject?, _ name: String) -> Int32? {
+        guard let target, let kind = calls.GetObjectClass(env, target),
+              let field = calls.GetFieldID(env, kind, name, "I"), !threw()
+        else {
+            threw()
+            return nil
+        }
+        return calls.GetIntField(env, target, field)
+    }
 }
 
 /// Wraps `android.app.Activity` calls over JNI.
@@ -229,12 +239,20 @@ struct ActivityCalls {
         java.text(java.object(activity, "getPackageName", "()Ljava/lang/String;"))
     }
 
+    private func packageInfo() -> jobject? {
+        let packages = java.object(activity, "getPackageManager", "()Landroid/content/pm/PackageManager;")
+        return java.object(packages, "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+                           [jvalue(l: java.string(packageName() ?? "")), jvalue(i: 0)])
+    }
+
     /// Returns `versionName` from the package's `PackageInfo`.
     func versionName() -> String? {
-        let packages = java.object(activity, "getPackageManager", "()Landroid/content/pm/PackageManager;")
-        let info = java.object(packages, "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
-                               [jvalue(l: java.string(packageName() ?? "")), jvalue(i: 0)])
-        return java.stringField(info, "versionName")
+        java.stringField(packageInfo(), "versionName")
+    }
+
+    /// Returns `versionCode` (the build number) from the package's `PackageInfo`.
+    func versionCode() -> Int32? {
+        java.intField(packageInfo(), "versionCode")
     }
 
     /// Launches another activity in this package in a new task.

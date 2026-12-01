@@ -193,6 +193,11 @@ void igTextWrapped(const char *text) {
     ImGui::TextUnformatted(text);
     ImGui::PopTextWrapPos();
 }
+void igBulletWrapped(const char *text) {
+    ImGui::Bullet();
+    ImGui::SameLine();
+    igTextWrapped(text);
+}
 void igSeparatorText(const char *text) { ImGui::SeparatorText(text); }
 bool igButton(const char *label, float width, float height) { return ImGui::Button(label, ImVec2(width, height)); }
 bool igCheckbox(const char *label, bool *value) { return ImGui::Checkbox(label, value); }

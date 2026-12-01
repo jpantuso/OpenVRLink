@@ -84,6 +84,7 @@ public final class StreamSession: StreamingSession {
     private var streamingSince: Date?
     static let extensionsWait: TimeInterval = 15
     private var gammaReported: Float = 1
+    private var atlasReported: [Int] = []
     private let started = Uptime.nanoseconds
     /// Latest `oxModels` bitmask received from the host, or `nil` until received. Guarded by `lock`.
     private var hostModelsHeard: UInt32?
@@ -675,6 +676,14 @@ public final class StreamSession: StreamingSession {
             framesReceived += 1
             lastHeard = Uptime.nanoseconds
             var layout = frame.metadata.layout(profile: profile)
+            let metadata = frame.metadata
+            let atlas = [metadata.atlasWidth, metadata.atlasHeight, metadata.tileWidth, metadata.tileHeight]
+            if atlas != atlasReported {
+                atlasReported = atlas
+                let arrangement = ["four tiles stacked", "two rows of two tiles", "two tiles stacked, no foveal tiles"]
+                onLog?("video: \(atlas[0]) x \(atlas[1]) picture of \(atlas[2]) x \(atlas[3]) tiles, "
+                       + arrangement[metadata.arrangement == .stacked ? 0 : metadata.arrangement == .grid ? 1 : 2])
+            }
             lock.lock()
             layout.encodingGamma = extensions.encodingGamma(atMilliseconds: Uptime.nanoseconds / 1_000_000)
             let gammaChanged = layout.encodingGamma != gammaReported

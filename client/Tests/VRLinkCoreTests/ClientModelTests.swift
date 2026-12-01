@@ -439,3 +439,91 @@ final class PictureSizeTests: XCTestCase {
         XCTAssertTrue(bits.ranOut)
     }
 }
+
+final class AtlasArrangementTests: XCTestCase {
+    private func metadata(atlas: (Int, Int), tile: (Int, Int)) -> FrameMetadata {
+        var header = Bytes(repeating: 0, count: 0xF0)
+        for (at, value) in [(0xE6, atlas.0), (0xE8, atlas.1), (0xEA, tile.0), (0xEC, tile.1)] {
+            header[at] = UInt8(value & 0xFF); header[at + 1] = UInt8(value >> 8)
+        }
+        for eye in [0xC8, 0xD0] {
+            for (at, value) in [(0, 576), (2, 576), (4, 2304), (6, 2304)] {
+                header[eye + at] = UInt8(value & 0xFF); header[eye + at + 1] = UInt8(value >> 8)
+            }
+        }
+        return FrameMetadata(header)
+    }
+
+    /// The tile's bounds in atlas pixels, undoing the half-texel inset.
+    private func pixels(_ tile: FrameLayout.Tile, atlas: (Int, Int)) -> [Int] {
+        [Int((tile.left * Float(atlas.0)).rounded(.down)), Int((tile.right * Float(atlas.0)).rounded(.up)),
+         Int((tile.top * Float(atlas.1)).rounded(.down)), Int((tile.bottom * Float(atlas.1)).rounded(.up))]
+    }
+
+    func testStackedAtlas() {
+        let metadata = metadata(atlas: (1152, 4608), tile: (1152, 1152))
+        XCTAssertEqual(metadata.arrangement, .stacked)
+        let views = metadata.layout(profile: DeviceProfile()).views
+        // Base then fovea for each eye; the atlas runs left fovea, left base, right fovea, right base.
+        XCTAssertEqual(views.map { $0.tiles.map { pixels($0, atlas: (1152, 4608)) } }, [
+            [[0, 1152, 1152, 2304], [0, 1152, 0, 1152]],
+            [[0, 1152, 3456, 4608], [0, 1152, 2304, 3456]],
+        ])
+        XCTAssertEqual(views[0].tiles[0].left, 0)
+        XCTAssertEqual(views[0].tiles[0].right, 1)
+        XCTAssertEqual(views[0].sharp?.tile, 1)
+    }
+
+    func testGridAtlas() {
+        // Hosts whose encoder cannot take the tall stacked picture send one row per eye, base then fovea.
+        let metadata = metadata(atlas: (2304, 2304), tile: (1152, 1152))
+        XCTAssertEqual(metadata.arrangement, .grid)
+        let layout = metadata.layout(profile: DeviceProfile())
+        XCTAssertEqual(layout.views.map { $0.tiles.map { pixels($0, atlas: (2304, 2304)) } }, [
+            [[0, 1152, 0, 1152], [1152, 2304, 0, 1152]],
+            [[0, 1152, 1152, 2304], [1152, 2304, 1152, 2304]],
+        ])
+        // Neighboring tiles are kept half a texel apart in both directions.
+        let base = layout.views[0].tiles[0], fovea = layout.views[0].tiles[1]
+        XCTAssertEqual(base.right, 0.5 - 0.5 / 2304, accuracy: 1e-7)
+        XCTAssertEqual(fovea.left, 0.5 + 0.5 / 2304, accuracy: 1e-7)
+        XCTAssertGreaterThan(fovea.feather, 0)
+        XCTAssertEqual(layout.views[1].sharp?.tile, 1)
+        XCTAssertEqual(layout.eyePixels.width, 1152)
+        XCTAssertEqual(layout.eyePixels.height, 1152)
+    }
+
+    func testBaseOnlyAtlas() {
+        let metadata = metadata(atlas: (1536, 3072), tile: (1536, 1536))
+        XCTAssertEqual(metadata.arrangement, .baseOnly)
+        let views = metadata.layout(profile: DeviceProfile()).views
+        XCTAssertEqual(views.map { $0.tiles.map { pixels($0, atlas: (1536, 3072)) } }, [
+            [[0, 1536, 0, 1536]],
+            [[0, 1536, 1536, 3072]],
+        ])
+        XCTAssertNil(views[0].sharp)
+    }
+}
+
+final class ReleaseNotesTests: XCTestCase {
+    func testNotesAreFilteredByPlatform() {
+        let vision = ReleaseNotes.changes(on: .visionOS), android = ReleaseNotes.changes(on: .android)
+        XCTAssertFalse(vision.isEmpty)
+        XCTAssertFalse(android.isEmpty)
+        for note in ReleaseNotes.changes + ReleaseNotes.knownIssues {
+            XCTAssertEqual(ReleaseNotes.text(on: .visionOS).contains("• " + note.text), note.only != .android)
+            XCTAssertEqual(ReleaseNotes.text(on: .android).contains("• " + note.text), note.only != .visionOS)
+        }
+        XCTAssertTrue(ReleaseNotes.text(on: .visionOS).hasPrefix(ReleaseNotes.changesTitle))
+    }
+
+    func testRememberedLoadsFilesFromBeforeTheNotes() throws {
+        let old = try JSONDecoder().decode(ClientModel.Remembered.self, from: Data(#"{"address":"10.0.0.2","kind":"wivrn"}"#.utf8))
+        XCTAssertEqual(old.address, "10.0.0.2")
+        XCTAssertEqual(old.kind, .wivrn)
+        XCTAssertEqual(old.notesSeenFor, "")
+        var seen = old
+        seen.notesSeenFor = "0.3.0 build 1"
+        XCTAssertEqual(try JSONDecoder().decode(ClientModel.Remembered.self, from: JSONEncoder().encode(seen)), seen)
+    }
+}

@@ -116,6 +116,24 @@ final class PanelTests: XCTestCase {
         let panel = Panel(model: model, features: [.microphone, .chromaKey])
         panel.caption = "v0.0.0 test"
 
+        // Release notes take the panel over once per version until dismissed.
+        panel.showReleaseNotes(for: "0.0.0 build 1", on: .android)
+        XCTAssertEqual(model.remembered.notesSeenFor, "0.0.0 build 1")
+        for _ in 0..<4 { panel.update() }
+        save(panel.picture, as: "notes")
+        let withNotes = panel.picture.pixels
+        panel.pointer = (Float(panel.width) / 2, 716, true)
+        panel.update()
+        panel.pointer = (Float(panel.width) / 2, 716, false)
+        for _ in 0..<4 { panel.update() }
+        panel.pointer = nil
+        for _ in 0..<4 { panel.update() }
+        XCTAssertNotEqual(panel.picture.pixels, withNotes)
+        let dismissed = panel.picture.pixels
+        panel.showReleaseNotes(for: "0.0.0 build 1", on: .android)
+        for _ in 0..<4 { panel.update() }
+        XCTAssertEqual(panel.picture.pixels, dismissed)
+
         // Let ImGui settle its initial layout, then verify that an unchanged model skips rasterization.
         for _ in 0..<4 { panel.update() }
         XCTAssertFalse(panel.update())

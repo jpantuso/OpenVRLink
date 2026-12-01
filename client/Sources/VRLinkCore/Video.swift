@@ -58,30 +58,66 @@ public struct FrameMetadata {
     /// Feathered border of the foveal tile, as a fraction of its width.
     static let foveaFeather: Float = 0.06
 
+    /// How the host packed the eye tiles into the decoded picture. The host
+    /// does not name the arrangement; like `vrlink`, the client infers it from
+    /// the atlas and tile sizes (docs/svl-video/frame-layout.md).
+    public enum Arrangement: Equatable {
+        /// Four tiles stacked from top to bottom: left fovea, left base,
+        /// right fovea, right base.
+        case stacked
+        /// Two rows, one per eye (left on top), each with the base tile on
+        /// the left and the foveal tile on the right.
+        case grid
+        /// Two base tiles stacked (left on top) with no foveal tiles.
+        case baseOnly
+    }
+
+    public var arrangement: Arrangement {
+        if Float(atlasHeight) / Float(max(1, tileHeight)) > 3 { return .stacked }
+        if Float(atlasWidth) / Float(max(1, tileWidth)) > 1.5 { return .grid }
+        return .baseOnly
+    }
+
     /// Builds the compositing tile layout for this frame: each eye draws its
     /// full-FOV base tile followed by the sharper foveal tile blended on top.
-    /// Tiles are stacked vertically in the decoded atlas from top to bottom:
-    /// left fovea, left base, right fovea, right base.
     public func layout(profile: DeviceProfile) -> FrameLayout {
-        let tiles = Float(atlasHeight / max(1, tileHeight))
-        // Rows are pulled in half a texel so that linear filtering does not
+        let arrangement = arrangement
+        // Edges are pulled in half a texel so that linear filtering does not
         // reach into the neighboring tile.
-        let halfTexel = 0.5 / Float(max(1, atlasHeight))
-        func tile(_ index: Int, _ frustum: Frustum, feather: Float) -> FrameLayout.Tile {
-            FrameLayout.Tile(frustum: frustum, top: Float(index) / tiles + halfTexel,
-                             bottom: Float(index + 1) / tiles - halfTexel, feather: feather)
+        let halfColumn = 0.5 / Float(max(1, atlasWidth)), halfRow = 0.5 / Float(max(1, atlasHeight))
+        /// A tile occupying one cell of the atlas divided into `columns` by `rows`.
+        func tile(column: Int, row: Int, columns: Int, rows: Int, _ frustum: Frustum, feather: Float) -> FrameLayout.Tile {
+            FrameLayout.Tile(frustum: frustum,
+                             left: columns == 1 ? 0 : Float(column) / Float(columns) + halfColumn,
+                             top: Float(row) / Float(rows) + halfRow,
+                             right: columns == 1 ? 1 : Float(column + 1) / Float(columns) - halfColumn,
+                             bottom: Float(row + 1) / Float(rows) - halfRow, feather: feather)
         }
         let views = Eye.allCases.map { eye -> FrameLayout.View in
             let base = profile.eyeFrusta[eye.rawValue]
             // Compute the world-space eye pose the host rendered from by applying the eye-in-head offset to `renderPose`.
+            let pose = renderPose.placing(profile.eyesInHead[eye.rawValue])
             let fovea = foveaFrustum(eye: eye.rawValue, base: base)
-            return FrameLayout.View(eye: renderPose.placing(profile.eyesInHead[eye.rawValue]), tiles: [
-                tile(eye.rawValue * 2 + 1, base, feather: 0),
-                tile(eye.rawValue * 2, fovea, feather: FrameMetadata.foveaFeather),
-            ], sharp: FrameLayout.Sharp(frustum: fovea, width: tileWidth, height: tileHeight, tile: 1,
-                                              rest: (tileWidth, tileHeight)))
+            let sharp = FrameLayout.Sharp(frustum: fovea, width: tileWidth, height: tileHeight, tile: 1,
+                                          rest: (tileWidth, tileHeight))
+            switch arrangement {
+            case .stacked:
+                return FrameLayout.View(eye: pose, tiles: [
+                    tile(column: 0, row: eye.rawValue * 2 + 1, columns: 1, rows: 4, base, feather: 0),
+                    tile(column: 0, row: eye.rawValue * 2, columns: 1, rows: 4, fovea, feather: FrameMetadata.foveaFeather),
+                ], sharp: sharp)
+            case .grid:
+                return FrameLayout.View(eye: pose, tiles: [
+                    tile(column: 0, row: eye.rawValue, columns: 2, rows: 2, base, feather: 0),
+                    tile(column: 1, row: eye.rawValue, columns: 2, rows: 2, fovea, feather: FrameMetadata.foveaFeather),
+                ], sharp: sharp)
+            case .baseOnly:
+                return FrameLayout.View(eye: pose, tiles: [
+                    tile(column: 0, row: eye.rawValue, columns: 1, rows: 2, base, feather: 0),
+                ])
+            }
         }
-        var layout = FrameLayout(views: views, eyePixels: (atlasWidth, tileHeight))
+        var layout = FrameLayout(views: views, eyePixels: (tileWidth, tileHeight))
         layout.encodedWith = .bt709
         if profile.hostChromaKey, let key = FrameLayout.HostKey(color: keyColor, dim: keyDims) {
             layout.hostKey = key

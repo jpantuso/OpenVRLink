@@ -83,7 +83,17 @@ public final class ClientModel {
     public struct Remembered: Codable, Equatable {
         public var address = ""
         public var kind = HostKind.steam
+        /// The app version whose release notes were last shown.
+        public var notesSeenFor = ""
         public init() {}
+
+        // Each field is optional in the file, so that files from older versions still load.
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            address = try values.decodeIfPresent(String.self, forKey: .address) ?? ""
+            kind = try values.decodeIfPresent(HostKind.self, forKey: .kind) ?? .steam
+            notesSeenFor = try values.decodeIfPresent(String.self, forKey: .notesSeenFor) ?? ""
+        }
     }
 
     public let finder: HostFinder

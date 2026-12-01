@@ -100,6 +100,8 @@ let package = Package(
         .executableTarget(name: "OpenVRLink", dependencies: [
             "VRLinkCore", "VRLinkVideoToolbox", "VRLinkMetal", "VRLinkAppleAudio", "VRLinkAppleNetwork", "VRLinkAppleFace",
         ]),
+        // Prints `ReleaseNotes` as Markdown for the release page (used by the local release helper).
+        .executableTarget(name: "OpenVRLinkReleaseNotes", dependencies: ["VRLinkCore"]),
         .testTarget(name: "VRLinkCoreTests", dependencies: ["VRLinkCore"]),
         .testTarget(name: "VRLinkPanelTests", dependencies: ["VRLinkCore", "VRLinkPanel"]),
         .testTarget(name: "VRLinkOpenXRTests", dependencies: ["VRLinkCore", "VRLinkOpenXR"]),

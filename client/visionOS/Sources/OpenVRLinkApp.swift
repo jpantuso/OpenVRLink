@@ -240,28 +240,8 @@ enum AppVersion {
         return version + " build " + build
     }()
 
-    // TODO: Remove these changes before App Store
-
-    /// Shown once after each update. Rewrite for each release.
-    static let changes = """
-    What's changed?
-
-    • Improved Metal renderer; higher framerate selections now work as expected most of the time
-    • Added support for SteamVR's built-in chroma keying and Room View passthrough
-    • Fixed color accuracy on SteamVR streams
-    • Improved automatic reconnection when a stream drops
-    • Added network hot-swapping between Wi-Fi and wired connections (stream may hitch briefly when switching, however)
-    • Added a button to reset settings to defaults
-
-    ___________________________
-
-    Known issues:
-
-    • With the RealityKit renderer, taking the headset off and putting it back on does not resume the stream.
-    • Streaming from ARM64 Linux machines (DGX Spark et al) for SteamVR Link is not currently working.
-    • PSVR2 models (and other features) require installing the companion app
-    • Room wall appearance does not work in SteamVR for now, only showing the floor does
-    """
+    /// Shown once after each update; the text is shared with the other apps (`ReleaseNotes`).
+    static let changes = ReleaseNotes.text(on: .visionOS)
 }
 
 /// Renders the three-layer app icon clipped to a circle, matching the visionOS

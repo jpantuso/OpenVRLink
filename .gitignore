@@ -25,3 +25,6 @@ package_all.sh
 # Android build output
 .build-android/
 client/android/build/
+
+# written by package_all.sh
+release-notes.md

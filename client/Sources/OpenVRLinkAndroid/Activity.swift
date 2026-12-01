@@ -153,6 +153,12 @@ final class App: @unchecked Sendable {
         panel.caption = (version.map { "v" + $0 + "  " } ?? "") + modelName
         panel.quirks = usualQuirks
         panel.quirksInEffect = quirks
+        // Release notes come up once after each update, keyed like the visionOS app on version and build.
+        if let version {
+            let build = with(activity) { $0.versionCode() } ?? nil
+            // The build number is the last two digits of the version code (client/android/build.sh).
+            panel.showReleaseNotes(for: version + (build.map { " build \($0 % 100)" } ?? ""), on: .android)
+        }
         self.panel = panel
         model.search()
 
