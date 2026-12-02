@@ -38,13 +38,11 @@ vertex Fragment vertexMain(uint index [[vertex_id]], ushort eye [[amplification_
 }
 
 // The atlas texture uses a hardware YCbCr pixel format whose sampler outputs RGB directly.
-// For client chroma keying, keyColor is in the render target's color space (linear or sRGB-encoded) and
-// keyRange holds the (near, far) HSV distance thresholds.
+// For client chroma keying, keyColor is in the render target's color space (linear or sRGB-encoded),
+// (keyH, keyS, keyV) is its precomputed HSV, and keyRange holds the (near, far) HSV distance thresholds.
 // When keyColor.a == 2 (hostKeyed), keyColor.rgb holds the host key color (0 or 1 per channel) and
 // keyRange holds (noiseFloor, dimOpacity).
-// The hasAlpha, gamma, and linearLight fields are kept for layout compatibility; the shader reads the
-// function constants HAS_ALPHA, GAMMA, and TARGET_LINEAR instead.
-struct QuadStyle { float feather; float hasAlpha; float gamma; float linearLight; float4 fill; float4 keyColor; float2 keyRange; };
+struct QuadStyle { float feather; float keyH; float keyS; float keyV; float4 fill; float4 keyColor; float2 keyRange; };
 
 // Settings that stay constant across frames are specialized via function constants (QuadRenderer.pipeline) so the
 // Metal compiler can eliminate unused branches and fold constant math. Client chroma-key colors and thresholds are
@@ -303,8 +301,8 @@ half3 rgb2hsv(half3 rgb) {
 // Two outputs for the one target: the color to add, and how much of
 // what is already there this quad covers.
 struct Blended {
-    float4 color [[color(0), index(0)]];
-    float4 cover [[color(0), index(1)]];
+    half4 color [[color(0), index(0)]];
+    half4 cover [[color(0), index(1)]];
 };
 
 // Each eye may show a picture of its own (a host that encodes the eyes
@@ -317,8 +315,9 @@ fragment Blended fragmentMain(Fragment in [[stage_in]], texture2d<float> atlas [
                               constant QuadStyle &style [[buffer(0)]]) {
     Blended out;
     if (style.fill.a > 0.0) {                            // a flat-colored quad
-        out.color = float4(style.fill.rgb * style.fill.a, style.fill.a);
-        out.cover = float4(style.fill.a);
+        half4 fill = half4(style.fill);
+        out.color = half4(fill.rgb * fill.a, fill.a);
+        out.cover = half4(fill.a);
         return out;
     }
     float2 uv = in.uv / in.ahead;
@@ -346,8 +345,8 @@ fragment Blended fragmentMain(Fragment in [[stage_in]], texture2d<float> atlas [
         }
         // Dual-source blending cross-fades the feathered foveal quad with the underlying base tile,
         // preserving combined passthrough opacity without adjusting the base tile's alpha.
-        out.color = float4(half4(shown, a) * feather);
-        out.cover = float4(feather);
+        out.color = half4(shown, a) * feather;
+        out.cover = half4(feather);
         return out;
     }
     half3 color = half3(in.eye == 0 ? atlas.sample(atlasSampler, uv).rgb : otherEyeAtlas.sample(atlasSampler, uv).rgb);
@@ -362,7 +361,7 @@ fragment Blended fragmentMain(Fragment in [[stage_in]], texture2d<float> atlas [
             color = linearFromSRGB(color);
         }
     }
-    half4 colorOut = half4(color.rgb, 1.0);
+    half4 colorOut = half4(color.rgb, 1.0h);
     // A host that sends transparency sends it as a picture of its own,
     // whose brightness is how opaque the colors are; the colors come
     // already multiplied by it. Where nothing is opaque nothing is
@@ -378,13 +377,13 @@ fragment Blended fragmentMain(Fragment in [[stage_in]], texture2d<float> atlas [
     if (CHROMAKEY_ENABLED) {
         half3 CHROMAKEY_COLOR = half3(style.keyColor.rgb);
         half2 CHROMAKEY_LERP_DIST_RANGE = half2(style.keyRange);
-        half4 chromaKeyHSV = half4(rgb2hsv(half3(CHROMAKEY_COLOR)), 1.0);
-        half4 newHSV = half4(rgb2hsv(color.rgb), 1.0);
-        half mask = colorclose_hsv(newHSV.rgb, chromaKeyHSV.rgb, half2(CHROMAKEY_LERP_DIST_RANGE));
-        if (mask <= 0.0) {
+        half3 chromaKeyHSV = half3(half(style.keyH), half(style.keyS), half(style.keyV));
+        half3 newHSV = rgb2hsv(color.rgb);
+        half mask = colorclose_hsv(newHSV, chromaKeyHSV, CHROMAKEY_LERP_DIST_RANGE);
+        if (mask <= 0.0h) {
             discard_fragment();                          // nothing drawn, no depth: the room shows
         }
-        colorOut = half4((colorOut.rgb * mask) - (half3(CHROMAKEY_COLOR) * (1.0 - mask)), colorOut.a * mask);
+        colorOut = half4((colorOut.rgb * mask) - (CHROMAKEY_COLOR * (1.0h - mask)), colorOut.a * mask);
     }
     // ALVR blends that color with "source alpha" for color and alpha
     // alike, which leaves (rgb * a, a * a) in an empty target. The same
@@ -392,7 +391,7 @@ fragment Blended fragmentMain(Fragment in [[stage_in]], texture2d<float> atlas [
     half4 keyed = half4(colorOut.rgb * colorOut.a, colorOut.a * colorOut.a * opacity);
 
     // Scale premultiplied color and dual-source coverage by the feather weight to cross-fade over the underlying quad.
-    out.color = float4(keyed * feather);
-    out.cover = float4(feather * opacity);
+    out.color = keyed * feather;
+    out.cover = half4(feather * opacity);
     return out;
 }

@@ -138,6 +138,8 @@ public final class VulkanXRGraphics: XRGraphics {
         var image: VkImage?
         var memory: VkDeviceMemory?
         var view: VkImageView?
+        var width = 1
+        var height = 1
         var lastUsed: Int
         /// Frame index in which this image was last acquired from `VK_QUEUE_FAMILY_FOREIGN_EXT`.
         var acquiredIn = 0
@@ -699,7 +701,7 @@ public final class VulkanXRGraphics: XRGraphics {
         imageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT.rawValue
         imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
-        var imported = Imported(lastUsed: frameCount)
+        var imported = Imported(width: Int(max(1, described.width)), height: Int(max(1, described.height)), lastUsed: frameCount)
         try Vulkan.check(vkCreateImage(device, &imageInfo, nil, &imported.image), "vkCreateImage")
 
         // Import the AHardwareBuffer directly as dedicated VkDeviceMemory.
@@ -751,8 +753,9 @@ public final class VulkanXRGraphics: XRGraphics {
         return imported.view
     }
 
-    /// Releases all hardware-buffer images acquired during this frame back to `VK_QUEUE_FAMILY_FOREIGN_EXT`.
+    /// Releases all hardware-buffer images acquired during this frame back to `VK_QUEUE_FAMILY_FOREIGN_EXT` in a single barrier.
     private func releasePictures() {
+        var barriers: [VkImageMemoryBarrier] = []
         for imported in imports.values where imported.acquiredIn == frameCount {
             var barrier = VkImageMemoryBarrier()
             barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
@@ -763,8 +766,12 @@ public final class VulkanXRGraphics: XRGraphics {
             barrier.dstQueueFamilyIndex = Vulkan.foreignQueueFamily
             barrier.image = imported.image
             barrier.subresourceRange = Vulkan.wholeColor
+            barriers.append(barrier)
+        }
+        guard !barriers.isEmpty else { return }
+        barriers.withUnsafeBufferPointer { buf in
             vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.rawValue, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT.rawValue,
-                                 0, 0, nil, 0, nil, 1, &barrier)
+                                 0, 0, nil, 0, nil, UInt32(buf.count), buf.baseAddress)
         }
     }
 
@@ -967,8 +974,7 @@ public final class VulkanXRGraphics: XRGraphics {
             vkCmdBindVertexBuffers(commands, 0, 1, &vertexHandle, &offset)
             var style = QuadStyle(feather: 0, hasAlpha: 0, gamma: 1, linearTarget: linearTarget ? 1 : 0, fill: [0, 0, 0, 0], key: nil,
                                   correction: asked.corrected ? colorCorrection : ColorProbe.noCorrection, probe: true)
-            vkCmdPushConstants(commands, sampling.layout, VK_SHADER_STAGE_FRAGMENT_BIT.rawValue, 0,
-                               UInt32(MemoryLayout<Float>.size * QuadStyle.floats), &style.values)
+            style.push(to: commands, layout: sampling.layout)
             let key = 0xFE << 8 | 0xFF
             if sets[key] == nil { sets[key] = try descriptors(sampling, color: color, alpha: color) }
             var set: VkDescriptorSet? = sets[key] ?? nil
@@ -1237,8 +1243,7 @@ public final class VulkanXRGraphics: XRGraphics {
             // Stereo matching only compares left and right luma, so skip gamma decoding and feathering.
             var style = QuadStyle(feather: 0, hasAlpha: 0, gamma: 1, linearTarget: linearTarget ? 1 : 0, fill: [0, 0, 0, 0], key: nil,
                                   correction: correction(for: asked.frame.layout))
-            vkCmdPushConstants(commands, sampling.layout, VK_SHADER_STAGE_FRAGMENT_BIT.rawValue, 0,
-                               UInt32(MemoryLayout<Float>.size * QuadStyle.floats), &style.values)
+            style.push(to: commands, layout: sampling.layout)
             for draw in draws {
                 guard let color = views[draw.picture] else { continue }
                 let key = draw.picture << 8 | 0xFF
@@ -1552,13 +1557,19 @@ public final class VulkanXRGraphics: XRGraphics {
 
             // Host chroma keying overrides the client's chroma key for this frame.
             let hostKey = frame?.layout.hostKey
+            var boundSet: VkDescriptorSet?
             for draw in mesh.draws {
                 let filled = draw.fill != nil
                 var size = (width: 1, height: 1)
                 if hostKey != nil, let pictures = frame?.pictures, pictures.indices.contains(draw.picture) {
-                    var described = AHardwareBuffer_Desc()
-                    AHardwareBuffer_describe(pictures[draw.picture].buffer, &described)
-                    size = (Int(described.width), Int(described.height))
+                    var id: UInt64 = 0
+                    if AHardwareBuffer_getId(pictures[draw.picture].buffer, &id) == 0, let cached = imports[id] {
+                        size = (cached.width, cached.height)
+                    } else {
+                        var described = AHardwareBuffer_Desc()
+                        AHardwareBuffer_describe(pictures[draw.picture].buffer, &described)
+                        size = (Int(described.width), Int(described.height))
+                    }
                 }
                 guard filled || (views.indices.contains(draw.picture) && views[draw.picture] != nil) else { continue }
                 // Solid-fill quads do not sample textures, but the descriptor layout still requires valid image views.
@@ -1574,13 +1585,15 @@ public final class VulkanXRGraphics: XRGraphics {
                     vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, try pipeline(kind, for: sampling))
                     bound = kind
                 }
-                vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, sampling.layout, 0, 1, &set, 0, nil)
+                if set != boundSet {
+                    vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, sampling.layout, 0, 1, &set, 0, nil)
+                    boundSet = set
+                }
                 var style = QuadStyle(feather: draw.feather, hasAlpha: alpha != nil && !filled ? 1 : 0, gamma: frame?.layout.encodingGamma ?? 1,
                                       linearTarget: linearTarget ? 1 : 0, fill: draw.fill ?? [0, 0, 0, 0], key: keying,
                                       correction: correction(for: frame?.layout), hostKey: hostKey.map { ($0, size.width, size.height) },
                                       dim: dimNow, covered: draw.covered)
-                vkCmdPushConstants(commands, sampling.layout, VK_SHADER_STAGE_FRAGMENT_BIT.rawValue, 0,
-                                   UInt32(MemoryLayout<Float>.size * QuadStyle.floats), &style.values)
+                style.push(to: commands, layout: sampling.layout)
                 vkCmdDrawIndexed(commands, UInt32(draw.indexCount), 1, UInt32(draw.firstIndex), Int32(draw.firstVertex), 0)
             }
             vertexBase += mesh.vertices.count
@@ -1659,31 +1672,49 @@ public final class VulkanXRGraphics: XRGraphics {
     }
 }
 
-/// Push-constant block matching `Style` in `quad.frag` (keep layout synchronized with the shader).
+/// Push-constant block matching `Style` in `quad.frag` (32 floats / 128 bytes, stack-allocated).
 private struct QuadStyle {
     static let floats = 32
-    var values: [Float]
+    var header: SIMD4<Float>
+    var fill: SIMD4<Float>
+    var keyColor: SIMD4<Float>
+    var keyRangeAndFlags: SIMD4<Float>
+    var fix0: SIMD4<Float>
+    var fix1: SIMD4<Float>
+    var fix2: SIMD4<Float>
+    var cover: SIMD4<Float>
 
-    /// - Parameters:
-    ///   - correction: Row-major 3x4 color correction matrix (`ColorProbe.Treatment.correction`).
-    ///   - probe: Encode unclamped sampled colors for `ColorProbe` readback instead of normal rendering.
-    ///   - hostKey: Host chroma key and texture dimensions in texels. Overrides `key` and reuses `fill.xy`
-    ///     when `fill.a == 0`.
-    ///   - dim: Passthrough dimming opacity behind a host-keyed frame (`0...1`).
-    ///   - covered: Normalized bounds and feather width of an overlapping feathered quad (`Quad.covered`).
-    ///   - opacity: Overall stream opacity (`0...1`).
     init(feather: Float, hasAlpha: Float, gamma: Float, linearTarget: Float, fill: [Float], key: ChromaKey?, correction: [Float],
          probe: Bool = false, hostKey: (key: FrameLayout.HostKey, width: Int, height: Int)? = nil, dim: Float = 0,
          covered: (left: Float, top: Float, right: Float, bottom: Float, feather: Float)? = nil, opacity: Float = 1) {
-        var fill = fill, keyed = key.map { $0.color + [1, $0.near, $0.far] } ?? [0, 0, 0, 0, 0, 0]
-        var cover: [Float] = [0, 0, 0, 0]
+        header = SIMD4(feather, hasAlpha, gamma, linearTarget)
         if let hostKey, fill[3] == 0 {
-            fill = [Float(hostKey.width), Float(hostKey.height), covered?.feather ?? 0, 0]
-            keyed = hostKey.key.rgb + [2, hostKey.key.effectiveNoiseFloor, dim]
-            if let covered { cover = [covered.left, covered.top, covered.right, covered.bottom] }
+            self.fill = SIMD4(Float(hostKey.width), Float(hostKey.height), covered?.feather ?? 0, 0)
+            let rgb = hostKey.key.rgb
+            keyColor = SIMD4(rgb[0], rgb[1], rgb[2], 2)
+            keyRangeAndFlags = SIMD4(hostKey.key.effectiveNoiseFloor, dim, probe ? 1 : 0, opacity)
+            cover = covered.map { SIMD4($0.left, $0.top, $0.right, $0.bottom) } ?? .zero
+        } else {
+            self.fill = SIMD4(fill[0], fill[1], fill[2], fill[3])
+            if let key {
+                keyColor = SIMD4(key.color[0], key.color[1], key.color[2], 1)
+                keyRangeAndFlags = SIMD4(key.near, key.far, probe ? 1 : 0, opacity)
+            } else {
+                keyColor = .zero
+                keyRangeAndFlags = SIMD4(0, 0, probe ? 1 : 0, opacity)
+            }
+            cover = .zero
         }
-        values = [feather, hasAlpha, gamma, linearTarget] + fill + keyed
-            + [probe ? 1 : 0, opacity] + correction + cover
+        fix0 = SIMD4(correction[0], correction[1], correction[2], correction[3])
+        fix1 = SIMD4(correction[4], correction[5], correction[6], correction[7])
+        fix2 = SIMD4(correction[8], correction[9], correction[10], correction[11])
+    }
+
+    mutating func push(to commands: VkCommandBuffer?, layout: VkPipelineLayout?) {
+        withUnsafeBytes(of: &self) { bytes in
+            vkCmdPushConstants(commands, layout, VK_SHADER_STAGE_FRAGMENT_BIT.rawValue, 0,
+                               UInt32(MemoryLayout<Float>.size * QuadStyle.floats), bytes.baseAddress)
+        }
     }
 }
 

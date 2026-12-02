@@ -36,7 +36,7 @@ final class BentPlane {
     private let projected: Bool
 
     private struct Vertex {
-        var position: SIMD3<Float> = .zero
+        var x: Float = 0, y: Float = 0, z: Float = 0
         var uv: SIMD2<Float> = .zero
         /// Stores vertex depth in `x` (`uv1.x`) for perspective-correct UV division; `y` is unused.
         var depth: SIMD2<Float> = .zero
@@ -56,12 +56,12 @@ final class BentPlane {
         down = cellsDown + 1
         var descriptor = LowLevelMesh.Descriptor()
         descriptor.vertexAttributes = [
-            .init(semantic: .position, format: .float3, offset: MemoryLayout<Vertex>.offset(of: \.position)!),
+            .init(semantic: .position, format: .float3, offset: MemoryLayout<Vertex>.offset(of: \.x)!),
             .init(semantic: .uv0, format: .float2, offset: MemoryLayout<Vertex>.offset(of: \.uv)!),
             .init(semantic: .uv1, format: .float2, offset: MemoryLayout<Vertex>.offset(of: \.depth)!),
         ]
         descriptor.vertexLayouts = [.init(bufferIndex: 0, bufferStride: MemoryLayout<Vertex>.stride)]
-        descriptor.indexType = .uint32
+        descriptor.indexType = .uint16
         descriptor.vertexCapacity = across * down
         descriptor.indexCapacity = cellsAcross * cellsDown * 6
         var uvs: [SIMD2<Float>] = []
@@ -73,7 +73,7 @@ final class BentPlane {
         self.mesh = mesh
         let across = across
         mesh.withUnsafeMutableIndices { bytes in
-            let generated: [UInt32] = QuadMesh.gridIndices(columns: cellsAcross, rows: cellsDown, topRightFirst: false)
+            let generated: [UInt16] = QuadMesh.gridIndices(columns: cellsAcross, rows: cellsDown, topRightFirst: false)
             generated.withUnsafeBytes { src in
                 if let srcBase = src.baseAddress, let dstBase = bytes.baseAddress {
                     dstBase.copyMemory(from: srcBase, byteCount: src.count)
@@ -109,7 +109,8 @@ final class BentPlane {
                         ahead = 1 / max(DepthField.range.lowerBound, min(DepthField.range.upperBound, depth.nearness(across: x, up: y)))
                     }
                     let index = row * across + column
-                    vertices[index] = Vertex(position: origin + (forward + right * x + up * y) * ahead,
+                    let pos = origin + (forward + right * x + up * y) * ahead
+                    vertices[index] = Vertex(x: pos.x, y: pos.y, z: pos.z,
                                              uv: projected ? uvs[index] * ahead : uvs[index], depth: [ahead, 0])
                 }
             }

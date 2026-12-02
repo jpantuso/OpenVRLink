@@ -113,7 +113,7 @@ public final class StereoShrink {
         }
         // Allocate `answers` with one column per matched cell and one row per pyramid level.
         if answers == nil {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: StereoShrink.mostCells,
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Float, width: StereoShrink.mostCells,
                                                                       height: matcher.levels.count, mipmapped: false)
             descriptor.usage = [.shaderWrite, .shaderRead]
             descriptor.storageMode = .shared
@@ -174,11 +174,14 @@ public final class StereoShrink {
                 corner(f.right, f.down, tile.right, tile.bottom); corner(f.left, f.down, tile.left, tile.bottom)
                 pictures.append(texture)
             }
-            guard let buffer = device.makeBuffer(bytes: corners, length: corners.count * MemoryLayout<Float>.size,
-                                                 options: .storageModeShared)
-            else { continue }
-            kept.append(buffer)
-            encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+            let byteLength = corners.count * MemoryLayout<Float>.size
+            if byteLength <= 4096 {
+                encoder.setVertexBytes(corners, length: byteLength, index: 0)
+            } else {
+                guard let buffer = device.makeBuffer(bytes: corners, length: byteLength, options: .storageModeShared) else { continue }
+                kept.append(buffer)
+                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+            }
             for (index, texture) in pictures.enumerated() {
                 encoder.setFragmentTexture(texture, index: 0)
                 encoder.drawPrimitives(type: .triangle, vertexStart: index * 6, vertexCount: 6)
@@ -230,8 +233,9 @@ public final class StereoShrink {
                 perNearness, level.grain, matcher.distinct.least, matcher.distinct.full,
             ]
             encoder.setBytes(settings, length: settings.count * MemoryLayout<Float>.size, index: 0)
-            encoder.dispatchThreadgroups(MTLSize(width: (listed.count + 15) / 16, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 16, height: 1, depth: 1))
+            let groupWidth = max(1, matching.threadExecutionWidth)
+            encoder.dispatchThreadgroups(MTLSize(width: (listed.count + groupWidth - 1) / groupWidth, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: groupWidth, height: 1, depth: 1))
         }
         encoder.endEncoding()
         return true
@@ -242,15 +246,28 @@ public final class StereoShrink {
     private func readings(for cells: [Int]) -> [StereoMatcher.Reading] {
         guard let answers else { return [] }
         let count = min(cells.count, StereoShrink.mostCells), levels = matcher.levels.count
-        var values = [Float](repeating: 0, count: StereoShrink.mostCells * levels * 4)
-        answers.getBytes(&values, bytesPerRow: StereoShrink.mostCells * 4 * MemoryLayout<Float>.size,
-                         from: MTLRegionMake2D(0, 0, StereoShrink.mostCells, levels), mipmapLevel: 0)
+        let totalCells = matcher.columns * matcher.rows
         let none = StereoMatcher.Reading(nearness: 0, trust: 0)
+        guard count > 0, levels > 0 else { return [StereoMatcher.Reading](repeating: none, count: totalCells) }
+        var values = [Float](repeating: 0, count: count * levels * 2)
+        answers.getBytes(&values, bytesPerRow: count * 2 * MemoryLayout<Float>.size,
+                         from: MTLRegionMake2D(0, 0, count, levels), mipmapLevel: 0)
         let byLevel = (0..<levels).map { level -> [StereoMatcher.Reading] in
-            var all = [StereoMatcher.Reading](repeating: none, count: matcher.columns * matcher.rows)
-            for item in 0..<count where all.indices.contains(cells[item]) {
-                let at = (level * StereoShrink.mostCells + item) * 4
-                all[cells[item]] = StereoMatcher.Reading(nearness: values[at], trust: values[at + 1])
+            var all = [StereoMatcher.Reading](repeating: none, count: totalCells)
+            values.withUnsafeBufferPointer { valBuf in
+                cells.withUnsafeBufferPointer { cellBuf in
+                    all.withUnsafeMutableBufferPointer { dstBuf in
+                        guard let vals = valBuf.baseAddress, let cellPtr = cellBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                        let rowBase = level * count * 2
+                        for item in 0..<count {
+                            let target = cellPtr[item]
+                            if target >= 0 && target < totalCells {
+                                let at = rowBase + item * 2
+                                dst[target] = StereoMatcher.Reading(nearness: vals[at], trust: vals[at + 1])
+                            }
+                        }
+                    }
+                }
             }
             return all
         }

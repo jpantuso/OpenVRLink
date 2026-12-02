@@ -23,7 +23,7 @@ struct FoveatedFlatten {
     let meshes: [MeshResource]
 
     private struct Vertex {
-        var position: SIMD3<Float> = .zero
+        var x: Float = 0, y: Float = 0, z: Float = 0
         var uv: SIMD2<Float> = .zero
     }
 
@@ -45,11 +45,11 @@ struct FoveatedFlatten {
         let across = Foveation.zonesAcross * 2 + 1, down = Foveation.zonesDown * 2 + 1
         var descriptor = LowLevelMesh.Descriptor()
         descriptor.vertexAttributes = [
-            .init(semantic: .position, format: .float3, offset: MemoryLayout<Vertex>.offset(of: \.position)!),
+            .init(semantic: .position, format: .float3, offset: MemoryLayout<Vertex>.offset(of: \.x)!),
             .init(semantic: .uv0, format: .float2, offset: MemoryLayout<Vertex>.offset(of: \.uv)!),
         ]
         descriptor.vertexLayouts = [.init(bufferIndex: 0, bufferStride: MemoryLayout<Vertex>.stride)]
-        descriptor.indexType = .uint32
+        descriptor.indexType = .uint16
         descriptor.vertexCapacity = across * down
         descriptor.indexCapacity = (across - 1) * (down - 1) * 6
         let mesh = try LowLevelMesh(descriptor: descriptor)
@@ -67,12 +67,12 @@ struct FoveatedFlatten {
                     // the shader samples the target UV computed above.
                     let fromBottom = 1 - fromTop
                     let v = eye == .left ? fromBottom * 2 : fromBottom * 2 - 1
-                    vertices[row * across + column] = Vertex(position: [x - 0.5, 0, y - 0.5], uv: [fromLeft, v])
+                    vertices[row * across + column] = Vertex(x: x - 0.5, y: 0, z: y - 0.5, uv: [fromLeft, v])
                 }
             }
         }
         mesh.withUnsafeMutableIndices { bytes in
-            let generated: [UInt32] = QuadMesh.gridIndices(columns: across - 1, rows: down - 1, topRightFirst: false)
+            let generated: [UInt16] = QuadMesh.gridIndices(columns: across - 1, rows: down - 1, topRightFirst: false)
             generated.withUnsafeBytes { src in
                 if let srcBase = src.baseAddress, let dstBase = bytes.baseAddress {
                     dstBase.copyMemory(from: srcBase, byteCount: src.count)

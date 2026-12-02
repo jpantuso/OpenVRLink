@@ -30,7 +30,10 @@ final class WindowDisplay: NSObject, MTKViewDelegate {
     private let settings: Settings
 
     /// Optional directory where rendered frames are saved as PNGs every 2 seconds for debugging.
-    var picturesFolder: URL?
+    var picturesFolder: URL? {
+        didSet { viewRef?.framebufferOnly = (picturesFolder == nil) }
+    }
+    private weak var viewRef: MTKView?
     private var lastPicture = Date.distantPast
     private var picturesSaved = 0
 
@@ -40,8 +43,9 @@ final class WindowDisplay: NSObject, MTKViewDelegate {
         view.device = device
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0.02, green: 0.02, blue: 0.03, alpha: 1)
-        // Allow reading back rendered textures when saving screenshots (`picturesFolder`).
-        view.framebufferOnly = false
+        // Keep framebufferOnly enabled unless debug PNG capture (`picturesFolder`) is turned on.
+        view.framebufferOnly = true
+        viewRef = view
         guard let renderer = QuadRenderer(device: device, colorFormat: view.colorPixelFormat) else { return nil }
         self.settings = settings
         self.queue = queue

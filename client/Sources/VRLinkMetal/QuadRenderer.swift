@@ -43,6 +43,33 @@ public final class QuadRenderer {
     private static let floatsPerVertex = 20
 
     private var triangleBuffers: [Int: MTLBuffer] = [:]
+    /// Triple-buffered vertex ring for depth-warped meshes larger than Metal's 4 KB `setVertexBytes` limit.
+    private var vertexRing: [MTLBuffer?] = [nil, nil, nil]
+    private var vertexRingSlot = 0
+
+    /// Fixed-layout uniform buffer matching `QuadStyle` in `Quad.metal` (64 bytes, zero heap allocation).
+    private struct StyleUniform {
+        var feather: Float
+        var keyH: Float
+        var keyS: Float
+        var keyV: Float
+        var fill: SIMD4<Float>
+        var keyColor: SIMD4<Float>
+        var keyRange: SIMD2<Float>
+        var pad: SIMD2<Float> = .zero
+    }
+
+    /// Converts an RGB color to HSV matching `rgb2hsv` in `Quad.metal` so the fragment shader skips it per pixel.
+    private static func rgbToHSV(_ rgb: [Float]) -> (Float, Float, Float) {
+        let r = rgb[0], g = rgb[1], b = rgb[2]
+        let p = g < b ? (b, g, Float(-1), Float(2.0 / 3.0)) : (g, b, Float(0), Float(-1.0 / 3.0))
+        let q = r < p.0 ? (p.0, p.1, p.3, r) : (r, p.1, p.2, p.0)
+        let d = q.0 - min(q.3, q.1)
+        let e: Float = 1e-4
+        let h = abs(q.2 + (q.3 - q.1) / (6 * d + e))
+        let s = d / (q.0 + e)
+        return (h, s, q.0)
+    }
 
     private let depthState: MTLDepthStencilState?
     private let linearOutput: Bool
@@ -255,10 +282,13 @@ public final class QuadRenderer {
         // Match the chroma-key color space to the sampled texture values:
         // linear light when linearOutput is enabled, or encoded sRGB values otherwise.
         let keyColor = (linearOutput ? chromaKey?.linearColor : chromaKey?.color) ?? [0, 0, 0]
+        let keyHSV = QuadRenderer.rgbToHSV(keyColor)
+        let clientKeyColor = SIMD4<Float>(keyColor[0], keyColor[1], keyColor[2], 0)
+        let clientKeyRange = SIMD2<Float>(chromaKey?.near ?? 0, chromaKey?.far ?? 1)
         // Host chroma keying overrides the client's chroma key for this frame.
         let dimNow = dimmer.step(dimming: hostKey?.dim == true)
-        let keying: [Float] = hostKey.map { $0.rgb + [2, $0.effectiveNoiseFloor, dimNow, 0, 0] }
-            ?? keyColor + [0, chromaKey?.near ?? 0, chromaKey?.far ?? 1, 0, 0]
+        let hostKeyColor = hostKey.map { SIMD4<Float>($0.rgb[0], $0.rgb[1], $0.rgb[2], 2) }
+        let hostKeyRange = hostKey.map { SIMD2<Float>($0.effectiveNoiseFloor, dimNow) }
         // Each eye can have a different quad layout or count (for example, when
         // eye-tracked foveation splits each eye's tiles differently). Each draw
         // call pairs one quad slot per eye; if one eye has fewer quads, its
@@ -270,7 +300,7 @@ public final class QuadRenderer {
         // Batch all quad vertices into a single buffer and record per-quad draw calls.
         struct Draw {
             var first: Int, columns: Int, rows: Int
-            var style: [Float]
+            var style: StyleUniform
             var shown: [MTLTexture?], alphas: [MTLTexture?]
             var kind: PipelineKind
         }
@@ -352,25 +382,41 @@ public final class QuadRenderer {
                 outCount = write
             }
             vertices.append(contentsOf: packed)
-            // Pack the `QuadStyle` uniform buffer: feather width, alpha flag, encoding gamma,
-            // linear-light flag, fill color, padded chroma-key color, and key thresholds.
+            let fill = style.fill.map { SIMD4<Float>($0[0], $0[1], $0[2], $0[3]) } ?? .zero
+            let uniform = StyleUniform(
+                feather: style.feather, keyH: keyHSV.0, keyS: keyHSV.1, keyV: keyHSV.2,
+                fill: fill,
+                keyColor: style.fill == nil ? (hostKeyColor ?? clientKeyColor) : clientKeyColor,
+                keyRange: style.fill == nil ? (hostKeyRange ?? clientKeyRange) : clientKeyRange
+            )
             draws.append(Draw(first: first, columns: columns, rows: rows,
-                              style: [style.feather, hasAlpha ? 1 : 0, encodingGamma, linearOutput ? 1 : 0]
-                                  + (style.fill ?? [0, 0, 0, 0])
-                                  + (style.fill == nil ? keying : keyColor + [0, chromaKey?.near ?? 0, chromaKey?.far ?? 1, 0, 0]),
+                              style: uniform,
                               shown: shown, alphas: alphas,
                               kind: PipelineKind(keyed: chromaKey != nil && hostKey == nil, gamma: encodingGamma,
                                                  sampledLinear: sampledLinear, hasAlpha: hasAlpha,
                                                  hostKey: hostKey != nil && style.fill == nil,
                                                  feathered: style.fill == nil && style.feather > 0)))
         }
-        guard !vertices.isEmpty,
-              let buffer = device.makeBuffer(bytes: vertices, length: vertices.count * MemoryLayout<Float>.size,
-                                             options: .storageModeShared)
-        else { return }
-        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+        guard !vertices.isEmpty else { return }
+        let vertexBytes = vertices.count * MemoryLayout<Float>.size
+        var retainedBuffer: MTLBuffer?
+        if vertexBytes <= 4096 {
+            encoder.setVertexBytes(vertices, length: vertexBytes, index: 0)
+        } else {
+            let slot = vertexRingSlot
+            vertexRingSlot = (vertexRingSlot + 1) % vertexRing.count
+            if vertexRing[slot] == nil || vertexRing[slot]!.length < vertexBytes {
+                vertexRing[slot] = device.makeBuffer(length: vertexBytes, options: .storageModeShared)
+            }
+            guard let buffer = vertexRing[slot] else { return }
+            vertices.withUnsafeBytes { src in
+                if let base = src.baseAddress { buffer.contents().copyMemory(from: base, byteCount: vertexBytes) }
+            }
+            encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+            retainedBuffer = buffer
+        }
         var bound: PipelineKind?
-        for draw in draws {
+        for var draw in draws {
             guard let triangles = triangles(columns: draw.columns, rows: draw.rows) else { continue }
             if draw.kind != bound {
                 guard let pipeline = pipeline(draw.kind) else { continue }
@@ -381,13 +427,13 @@ public final class QuadRenderer {
             encoder.setFragmentTexture(draw.shown[1] ?? placeholder, index: 1)
             encoder.setFragmentTexture(draw.alphas[0] ?? placeholder, index: 2)
             encoder.setFragmentTexture(draw.alphas[1] ?? placeholder, index: 3)
-            encoder.setFragmentBytes(draw.style, length: draw.style.count * MemoryLayout<Float>.size, index: 0)
+            encoder.setFragmentBytes(&draw.style, length: MemoryLayout<StyleUniform>.size, index: 0)
             // Metal offsets `vertex_id` by `baseVertex`, so every quad reuses 0-based grid indices.
             encoder.drawIndexedPrimitives(type: .triangle, indexCount: draw.columns * draw.rows * 6, indexType: .uint16,
                                           indexBuffer: triangles, indexBufferOffset: 0, instanceCount: 1,
                                           baseVertex: draw.first, baseInstance: 0)
         }
         let images = frame?.images
-        commands.addCompletedHandler { _ in _ = cvTextures; _ = images; _ = buffer }
+        commands.addCompletedHandler { _ in _ = cvTextures; _ = images; _ = retainedBuffer }
     }
 }
