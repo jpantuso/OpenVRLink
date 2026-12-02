@@ -75,16 +75,25 @@ extension StereoDepthEstimator where Frame == DecodedFrame {
                     return (max(firstX, min(lastX, Int(x - stepX / 4))) * kind.bytes + kind.taking,
                             max(firstX, min(lastX, Int(x + stepX / 4))) * kind.bytes + kind.taking)
                 }
-                for row in tileRows {
-                    let tangent = window.up - (Float(row) + 0.5) / perTangentDown
-                    let y = tileTop + (tile.frustum.up - tangent) / (tile.frustum.up - tile.frustum.down) * tileTall
-                    let upper = bytes + max(firstY, min(lastY, Int(y - stepY / 4))) * rowBytes
-                    let lower = bytes + max(firstY, min(lastY, Int(y + stepY / 4))) * rowBytes
-                    for (index, column) in tileColumns.enumerated() where !filled[row * width + column] {
-                        let (a, b) = sourceColumns[index]
-                        picture.pixels[row * width + column]
-                            = UInt8((Int(upper[a]) + Int(upper[b]) + Int(lower[a]) + Int(lower[b]) + 2) / 4)
-                        filled[row * width + column] = true
+                picture.pixels.withUnsafeMutableBufferPointer { dstBuf in
+                    filled.withUnsafeMutableBufferPointer { fillBuf in
+                        sourceColumns.withUnsafeBufferPointer { srcCols in
+                            guard let dst = dstBuf.baseAddress, let fill = fillBuf.baseAddress, let cols = srcCols.baseAddress else { return }
+                            let colStart = tileColumns.lowerBound, colCount = tileColumns.count
+                            for row in tileRows {
+                                let tangent = window.up - (Float(row) + 0.5) / perTangentDown
+                                let y = tileTop + (tile.frustum.up - tangent) / (tile.frustum.up - tile.frustum.down) * tileTall
+                                let upper = bytes + max(firstY, min(lastY, Int(y - stepY / 4))) * rowBytes
+                                let lower = bytes + max(firstY, min(lastY, Int(y + stepY / 4))) * rowBytes
+                                let rowOffset = row * width + colStart
+                                for index in 0..<colCount where !fill[rowOffset + index] {
+                                    let (a, b) = cols[index]
+                                    dst[rowOffset + index]
+                                        = UInt8((Int(upper[a]) + Int(upper[b]) + Int(lower[a]) + Int(lower[b]) + 2) / 4)
+                                    fill[rowOffset + index] = true
+                                }
+                            }
+                        }
                     }
                 }
             }

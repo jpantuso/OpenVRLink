@@ -302,47 +302,70 @@ public final class QuadRenderer {
             // dimensions; any flat quad in the pair is bilinearly interpolated across its corners.
             let columns = pair.compactMap { $0?.grid?.columns }.max() ?? 1, rows = pair.compactMap { $0?.grid?.rows }.max() ?? 1
             let first = vertices.count / QuadRenderer.floatsPerVertex
-            vertices.reserveCapacity(vertices.count + (columns + 1) * (rows + 1) * QuadRenderer.floatsPerVertex)
-            // Pack one vertex per grid point containing per-eye clip-space positions,
-            // color and alpha UVs, local tile UVs, and rendering-eye depth.
-            for row in 0...rows {
-                let down = Float(row) / Float(rows)
-                for column in 0...columns {
-                    let across = Float(column) / Float(columns)
-                    var ahead: (Float, Float) = (1, 1)
-                    for slot in 0..<2 {
-                        guard let quad = pair[slot] else {
-                            // Collapse all vertices to a single point so this eye renders degenerate zero-area triangles.
-                            vertices += [0, 0, 0, 1]
-                            continue
-                        }
-                        let eye = eyes[min(slot, eyes.count - 1)]
-                        let point: Vec3
-                        if let grid = quad.grid, grid.columns == columns, grid.rows == rows {
-                            point = grid.points[row * (columns + 1) + column]
-                            if slot == 0 { ahead.0 = grid.ahead[row * (columns + 1) + column] } else { ahead.1 = grid.ahead[row * (columns + 1) + column] }
+            let vertexCount = (columns + 1) * (rows + 1)
+            let invCols = 1 / Float(columns), invRows = 1 / Float(rows)
+            let q0 = pair[0], q1 = pair[1]
+            let eye0 = eyes[0], eye1 = eyes[min(1, eyes.count - 1)]
+            let g0 = (q0?.grid?.columns == columns && q0?.grid?.rows == rows) ? q0?.grid : nil
+            let g1 = (q1?.grid?.columns == columns && q1?.grid?.rows == rows) ? q1?.grid : nil
+            let packed = [Float](unsafeUninitializedCapacity: vertexCount * QuadRenderer.floatsPerVertex) { buf, outCount in
+                guard let dst = buf.baseAddress else { return }
+                var write = 0
+                var idx = 0
+                for row in 0...rows {
+                    let down = Float(row) * invRows
+                    for column in 0...columns {
+                        let across = Float(column) * invCols
+                        var ahead0: Float = 1, ahead1: Float = 1
+                        if let q0 {
+                            let point: Vec3
+                            if let g0 {
+                                point = g0.points[idx]
+                                ahead0 = g0.ahead[idx]
+                            } else {
+                                let top = q0.corners[0] * (1 - across) + q0.corners[1] * across
+                                let bottom = q0.corners[2] * (1 - across) + q0.corners[3] * across
+                                point = top * (1 - down) + bottom * down
+                            }
+                            let clip = eye0.view.frustum.project(point, from: eye0.view.eye, near: near, far: far, reversed: reversedDepth)
+                            dst[write] = clip.x; dst[write + 1] = clip.y; dst[write + 2] = clip.z; dst[write + 3] = clip.w
                         } else {
-                            // Bilinearly interpolate across the four corners when this eye's quad has no matching grid.
-                            let top = quad.corners[0] * (1 - across) + quad.corners[1] * across
-                            let bottom = quad.corners[2] * (1 - across) + quad.corners[3] * across
-                            point = top * (1 - down) + bottom * down
+                            dst[write] = 0; dst[write + 1] = 0; dst[write + 2] = 0; dst[write + 3] = 1
                         }
-                        vertices += eye.view.frustum.project(point, from: eye.view.eye, near: near, far: far, reversed: reversedDepth)
+                        if let q1 {
+                            let point: Vec3
+                            if let g1 {
+                                point = g1.points[idx]
+                                ahead1 = g1.ahead[idx]
+                            } else {
+                                let top = q1.corners[0] * (1 - across) + q1.corners[1] * across
+                                let bottom = q1.corners[2] * (1 - across) + q1.corners[3] * across
+                                point = top * (1 - down) + bottom * down
+                            }
+                            let clip = eye1.view.frustum.project(point, from: eye1.view.eye, near: near, far: far, reversed: reversedDepth)
+                            dst[write + 4] = clip.x; dst[write + 5] = clip.y; dst[write + 6] = clip.z; dst[write + 7] = clip.w
+                        } else {
+                            dst[write + 4] = 0; dst[write + 5] = 0; dst[write + 6] = 0; dst[write + 7] = 1
+                        }
+                        dst[write + 8] = q0.map { $0.atlasLeft + ($0.atlasRight - $0.atlasLeft) * across } ?? 0
+                        dst[write + 9] = q0.map { $0.atlasTop + ($0.atlasBottom - $0.atlasTop) * down } ?? 0
+                        dst[write + 10] = q1.map { $0.atlasLeft + ($0.atlasRight - $0.atlasLeft) * across } ?? 0
+                        dst[write + 11] = q1.map { $0.atlasTop + ($0.atlasBottom - $0.atlasTop) * down } ?? 0
+                        dst[write + 12] = q0?.alpha.map { $0.left + ($0.right - $0.left) * across } ?? 0
+                        dst[write + 13] = q0?.alpha.map { $0.top + ($0.bottom - $0.top) * down } ?? 0
+                        dst[write + 14] = q1?.alpha.map { $0.left + ($0.right - $0.left) * across } ?? 0
+                        dst[write + 15] = q1?.alpha.map { $0.top + ($0.bottom - $0.top) * down } ?? 0
+                        dst[write + 16] = across
+                        dst[write + 17] = down
+                        dst[write + 18] = ahead0
+                        dst[write + 19] = ahead1
+                        write += 20
+                        idx += 1
                     }
-                    for quad in pair {
-                        vertices.append(quad.map { $0.atlasLeft + ($0.atlasRight - $0.atlasLeft) * across } ?? 0)
-                        vertices.append(quad.map { $0.atlasTop + ($0.atlasBottom - $0.atlasTop) * down } ?? 0)
-                    }
-                    for quad in pair {
-                        vertices.append(quad?.alpha.map { $0.left + ($0.right - $0.left) * across } ?? 0)
-                        vertices.append(quad?.alpha.map { $0.top + ($0.bottom - $0.top) * down } ?? 0)
-                    }
-                    vertices.append(across)
-                    vertices.append(down)
-                    vertices.append(ahead.0)
-                    vertices.append(ahead.1)
                 }
+                outCount = write
             }
+            vertices.append(contentsOf: packed)
             // Pack the `QuadStyle` uniform buffer: feather width, alpha flag, encoding gamma,
             // linear-light flag, fill color, padded chroma-key color, and key thresholds.
             draws.append(Draw(first: first, columns: columns, rows: rows,

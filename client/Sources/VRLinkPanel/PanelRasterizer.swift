@@ -33,10 +33,11 @@ struct PanelRasterizer {
     let atlas: [UInt8]
     let atlasWidth: Int, atlasHeight: Int
 
-    private func coverage(_ u: Float, _ v: Float) -> Int {
+    @inline(__always)
+    private func coverage(_ u: Float, _ v: Float, _ atlasPtr: UnsafePointer<UInt8>) -> Int {
         let x = min(atlasWidth - 1, max(0, Int(u * Float(atlasWidth))))
         let y = min(atlasHeight - 1, max(0, Int(v * Float(atlasHeight))))
-        return Int(atlas[y * atlasWidth + x])
+        return Int(atlasPtr[y * atlasWidth + x])
     }
 
     /// Alpha-blends a straight RGBA color (`alpha` in `0...255`) over the premultiplied destination pixel at byte offset `at`.
@@ -65,36 +66,52 @@ struct PanelRasterizer {
         let right = min(width, Int(clip.2.rounded(.up))), bottom = min(height, Int(clip.3.rounded(.up)))
         guard left < right, top < bottom else { return }
         picture.pixels.withUnsafeMutableBufferPointer { buffer in
-            guard let pixels = buffer.baseAddress else { return }
-            var at = 0
-            while at + 2 < indices.count {
-                let a = vertices[Int(indices[at])], b = vertices[Int(indices[at + 1])], c = vertices[Int(indices[at + 2])]
-                // Fast path for two triangles (a, b, c) and (a, c, d) forming a single-color axis-aligned quad.
-                if at + 5 < indices.count, indices[at + 3] == indices[at], indices[at + 4] == indices[at + 2] {
-                    let d = vertices[Int(indices[at + 5])]
-                    if a.color == b.color, b.color == c.color, c.color == d.color,
-                       a.y == b.y, b.x == c.x, c.y == d.y, d.x == a.x, b.u == c.u, a.v == b.v, d.u == a.u, c.v == d.v {
-                        rectangle(a, c, pixels, width, left, top, right, bottom)
-                        at += 6
-                        continue
+            atlas.withUnsafeBufferPointer { atlasBuffer in
+                guard let pixels = buffer.baseAddress, let atlasPtr = atlasBuffer.baseAddress,
+                      let verts = vertices.baseAddress, let idxs = indices.baseAddress else { return }
+                let indexCount = indices.count
+                var at = 0
+                while at + 2 < indexCount {
+                    let i0 = idxs[at], i1 = idxs[at + 1], i2 = idxs[at + 2]
+                    let a = verts[Int(i0)], b = verts[Int(i1)], c = verts[Int(i2)]
+                    // Fast path for two triangles (a, b, c) and (a, c, d) forming a single-color axis-aligned quad.
+                    if at + 5 < indexCount, idxs[at + 3] == i0, idxs[at + 4] == i2 {
+                        let d = verts[Int(idxs[at + 5])]
+                        if a.color == b.color, b.color == c.color, c.color == d.color,
+                           a.y == b.y, b.x == c.x, c.y == d.y, d.x == a.x, b.u == c.u, a.v == b.v, d.u == a.u, c.v == d.v {
+                            rectangle(a, c, pixels, atlasPtr, width, left, top, right, bottom)
+                            at += 6
+                            continue
+                        }
                     }
+                    triangle(a, b, c, pixels, atlasPtr, width, left, top, right, bottom)
+                    at += 3
                 }
-                triangle(a, b, c, pixels, width, left, top, right, bottom)
-                at += 3
             }
         }
     }
 
     /// Fills an axis-aligned rectangle from top-left `a` to bottom-right `c` at pixel centers.
-    private func rectangle(_ a: Vertex, _ c: Vertex, _ pixels: UnsafeMutablePointer<UInt8>, _ width: Int,
-                           _ left: Int, _ top: Int, _ right: Int, _ bottom: Int) {
+    private func rectangle(_ a: Vertex, _ c: Vertex, _ pixels: UnsafeMutablePointer<UInt8>, _ atlasPtr: UnsafePointer<UInt8>,
+                           _ width: Int, _ left: Int, _ top: Int, _ right: Int, _ bottom: Int) {
         let x0 = max(left, Int((min(a.x, c.x) - 0.5).rounded(.up))), x1 = min(right, Int((max(a.x, c.x) - 0.5).rounded(.up)))
         let y0 = max(top, Int((min(a.y, c.y) - 0.5).rounded(.up))), y1 = min(bottom, Int((max(a.y, c.y) - 0.5).rounded(.up)))
         guard x0 < x1, y0 < y1 else { return }
         let r = Int(a.color & 0xFF), g = Int(a.color >> 8 & 0xFF), b = Int(a.color >> 16 & 0xFF), alpha = Int(a.color >> 24)
         if a.u == c.u && a.v == c.v {
             // Uniform UV across the quad (for example, sampling the font atlas's solid white pixel for flat fills).
-            let whole = alpha * coverage(a.u, a.v) / 255
+            let whole = alpha * coverage(a.u, a.v, atlasPtr) / 255
+            if whole <= 0 { return }
+            if whole >= 255 {
+                let packed = (a.color & 0x00FF_FFFF) | 0xFF00_0000
+                let span = x1 - x0
+                let pixels32 = UnsafeMutableRawPointer(pixels).assumingMemoryBound(to: UInt32.self)
+                for y in y0..<y1 {
+                    let row = pixels32 + y * width + x0
+                    for x in 0..<span { row[x] = packed }
+                }
+                return
+            }
             for y in y0..<y1 {
                 var at = (y * width + x0) * 4
                 for _ in x0..<x1 {
@@ -112,7 +129,7 @@ struct PanelRasterizer {
             var at = (y * width + x0) * 4
             for x in x0..<x1 {
                 let u = a.u + (Float(x) + 0.5 - a.x) * perX
-                let covered = Int(atlas[row + min(atlasWidth - 1, max(0, Int(u * Float(atlasWidth))))])
+                let covered = Int(atlasPtr[row + min(atlasWidth - 1, max(0, Int(u * Float(atlasWidth))))])
                 if covered != 0 { PanelRasterizer.blend(pixels, at, r, g, b, alpha * covered / 255) }
                 at += 4
             }
@@ -120,8 +137,8 @@ struct PanelRasterizer {
     }
 
     /// Rasterizes a general triangle, interpolating vertex color and UV coordinates at pixel centers.
-    private func triangle(_ a: Vertex, _ b: Vertex, _ c: Vertex, _ pixels: UnsafeMutablePointer<UInt8>, _ width: Int,
-                          _ left: Int, _ top: Int, _ right: Int, _ bottom: Int) {
+    private func triangle(_ a: Vertex, _ b: Vertex, _ c: Vertex, _ pixels: UnsafeMutablePointer<UInt8>,
+                          _ atlasPtr: UnsafePointer<UInt8>, _ width: Int, _ left: Int, _ top: Int, _ right: Int, _ bottom: Int) {
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
         guard area != 0 else { return }
         // Bounding box of pixel centers, inclusive of edges (the top-left tie-breaking bias below handles shared edges).
@@ -130,7 +147,7 @@ struct PanelRasterizer {
         guard x0 < x1, y0 < y1 else { return }
         let scale = 1 / area
         let plain = a.u == b.u && b.u == c.u && a.v == b.v && b.v == c.v
-        let plainCoverage = plain ? coverage(a.u, a.v) : 255
+        let plainCoverage = plain ? coverage(a.u, a.v, atlasPtr) : 255
         let same = a.color == b.color && b.color == c.color
         func channels(_ color: UInt32) -> (Float, Float, Float, Float) {
             (Float(color & 0xFF), Float(color >> 8 & 0xFF), Float(color >> 16 & 0xFF), Float(color >> 24))
@@ -160,7 +177,7 @@ struct PanelRasterizer {
             // on each side), then refine the endpoints with the exact edge test.
             var first = x0, last = x1 - 1
             let start = weights(Float(x0) + 0.5, py)
-            for (weight, step) in [(start.0, stepA), (start.1, stepB), (start.2, stepC)] {
+            @inline(__always) func clipEdge(_ weight: Float, _ step: Float) {
                 if step > 0 {
                     let from = -weight / step
                     if from > 1 { first = max(first, x0 + Int(min(from, Float(x1 - x0))) - 1) }
@@ -169,6 +186,9 @@ struct PanelRasterizer {
                     if until < Float(x1 - x0) { last = min(last, x0 + Int(max(until, -1)) + 1) }
                 }
             }
+            clipEdge(start.0, stepA)
+            clipEdge(start.1, stepB)
+            clipEdge(start.2, stepC)
             while first <= last, !inside(first, py) { first += 1 }
             while last >= first, !inside(last, py) { last -= 1 }
             guard first <= last else { continue }
@@ -183,7 +203,7 @@ struct PanelRasterizer {
             for x in first...last {
                 let (wa, wb, wc) = weights(Float(x) + 0.5, py)
                 var covered = plainCoverage
-                if !plain { covered = coverage(wa * a.u + wb * b.u + wc * c.u, wa * a.v + wb * b.v + wc * c.v) }
+                if !plain { covered = coverage(wa * a.u + wb * b.u + wc * c.u, wa * a.v + wb * b.v + wc * c.v, atlasPtr) }
                 if same {
                     PanelRasterizer.blend(pixels, at, Int(ca.0), Int(ca.1), Int(ca.2), Int(ca.3) * covered / 255)
                 } else {

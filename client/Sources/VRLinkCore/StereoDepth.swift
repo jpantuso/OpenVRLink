@@ -64,11 +64,19 @@ public struct StereoPair {
     public func halved() -> StereoPair {
         func half(_ picture: LumaPicture) -> LumaPicture {
             var out = LumaPicture(width: picture.width / 2, height: picture.height / 2)
-            for row in 0..<out.height {
-                for column in 0..<out.width {
-                    let from = row * 2 * picture.width + column * 2
-                    out.pixels[row * out.width + column] = UInt8((Int(picture.pixels[from]) + Int(picture.pixels[from + 1])
-                        + Int(picture.pixels[from + picture.width]) + Int(picture.pixels[from + picture.width + 1]) + 2) / 4)
+            let srcW = picture.width, dstW = out.width, dstH = out.height
+            picture.pixels.withUnsafeBufferPointer { srcBuf in
+                out.pixels.withUnsafeMutableBufferPointer { dstBuf in
+                    guard let src = srcBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                    for row in 0..<dstH {
+                        let srcRow = row * 2 * srcW
+                        let dstRow = row * dstW
+                        for column in 0..<dstW {
+                            let from = srcRow + column * 2
+                            dst[dstRow + column] = UInt8((Int(src[from]) + Int(src[from + 1])
+                                + Int(src[from + srcW]) + Int(src[from + srcW + 1]) + 2) / 4)
+                        }
+                    }
                 }
             }
             return out
@@ -293,63 +301,70 @@ extension DepthField {
         let upward = Vec3(target.up.dot(from.right), target.up.dot(from.up), target.up.dot(from.forward))
         let forward = Vec3(target.forward.dot(from.right), target.forward.dot(from.up), target.forward.dot(from.forward))
         var out = [(across: Float, up: Float, nearness: Float)](repeating: (0, 0, -1), count: columns * rows)
+        let probes: (Float, Float, Float, Float, Float) = (0.3, 0.6, 1.2, 2.5, 5)
         nearness.withUnsafeBufferPointer { values in
-            let sample = Sampler(values.baseAddress!, columns: columns, rows: rows, window: window)
-            // Intersect a sight ray with the previous depth map's heightfield using fixed-point iteration.
-            // Each step projects the current point on the ray into the old view, samples the old depth there,
-            // and updates the ray distance `ahead` until the two agree.
-            @inline(__always) func settle(_ line: Vec3, from start: Float) -> (across: Float, up: Float, ahead: Float, miss: Float) {
-                var ahead = start, across = line.x / line.z, up = line.y / line.z, miss = Float.infinity
-                for round in 0..<4 {
-                    let z = step.z + line.z * ahead
-                    guard z > 0.05 else { return (across, up, ahead, .infinity) }
-                    across = (step.x + line.x * ahead) / z
-                    up = (step.y + line.y * ahead) / z
-                    let was = 1 / max(0.005, sample(across, up))                       // meters ahead of the old pose
-                    miss = abs(z - was) / was
-                    // Stop early once the ray distance converges, which usually happens on the first step between consecutive frames.
-                    if miss < 0.002 { break }
-                    if round < 3 { ahead = max(0.05, (was - step.z) / line.z) }
+            out.withUnsafeMutableBufferPointer { outBuf in
+                guard let dst = outBuf.baseAddress else { return }
+                let sample = Sampler(values.baseAddress!, columns: columns, rows: rows, window: window)
+                // Intersect a sight ray with the previous depth map's heightfield using fixed-point iteration.
+                // Each step projects the current point on the ray into the old view, samples the old depth there,
+                // and updates the ray distance `ahead` until the two agree.
+                @inline(__always) func settle(_ line: Vec3, from start: Float) -> (across: Float, up: Float, ahead: Float, miss: Float) {
+                    var ahead = start, across = line.x / line.z, up = line.y / line.z, miss = Float.infinity
+                    for round in 0..<4 {
+                        let z = step.z + line.z * ahead
+                        guard z > 0.05 else { return (across, up, ahead, .infinity) }
+                        across = (step.x + line.x * ahead) / z
+                        up = (step.y + line.y * ahead) / z
+                        let was = 1 / max(0.005, sample(across, up))                       // meters ahead of the old pose
+                        miss = abs(z - was) / was
+                        // Stop early once the ray distance converges, which usually happens on the first step between consecutive frames.
+                        if miss < 0.002 { break }
+                        if round < 3 { ahead = max(0.05, (was - step.z) / line.z) }
+                    }
+                    return (across, up, ahead, miss)
                 }
-                return (across, up, ahead, miss)
-            }
-            for row in 0..<rows {
-                for column in 0..<columns {
-                    let (x, y) = direction(column: column, row: row)
-                    // Sight ray from `target` expressed in this field's coordinate frame.
-                    let line = Vec3(right.x * x + upward.x * y + forward.x, right.y * x + upward.y * y + forward.y,
-                                    right.z * x + upward.z * y + forward.z)
-                    // Leave rays pointing ~87 degrees or more from the original forward axis marked invalid.
-                    guard line.z > 0.05 else {
-                        out[row * columns + column] = (x, y, -1)
-                        continue
-                    }
-                    // Seed from pure rotation, which is exact when the head has not translated.
-                    let turned = 1 / max(0.005, sample(line.x / line.z, line.y / line.z))
-                    let seed = max(0.05, (turned - step.z) / line.z)
-                    var found = settle(line, from: seed)
-                    if moved {
-                        // Head translation can cause nearby geometry to occlude the rotation-seeded ray;
-                        // probe several closer starting distances and keep the nearest consistent hit.
-                        let consistent = found.miss <= 0.15
-                        // Only run fixed-point iteration from a probe distance if the old depth map is
-                        // significantly closer at that point than the rotation-seeded hit.
-                        let behind = consistent ? step.z + line.z * found.ahead : Float.infinity
-                        if !consistent { found.ahead = .infinity }
-                        for start: Float in [0.3, 0.6, 1.2, 2.5, 5] {
-                            if consistent {
-                                guard start < found.ahead else { break }
-                                let z = step.z + line.z * start
-                                guard z > 0.05 else { continue }
-                                let was = 1 / max(0.005, sample((step.x + line.x * start) / z, (step.y + line.y * start) / z))
-                                guard was < 0.9 * behind else { continue }
-                            }
-                            let other = settle(line, from: start)
-                            if other.miss <= 0.15, other.ahead < found.ahead { found = other }
+                for row in 0..<rows {
+                    let rowOffset = row * columns
+                    for column in 0..<columns {
+                        let (x, y) = direction(column: column, row: row)
+                        // Sight ray from `target` expressed in this field's coordinate frame.
+                        let line = Vec3(right.x * x + upward.x * y + forward.x, right.y * x + upward.y * y + forward.y,
+                                        right.z * x + upward.z * y + forward.z)
+                        // Leave rays pointing ~87 degrees or more from the original forward axis marked invalid.
+                        guard line.z > 0.05 else {
+                            dst[rowOffset + column] = (x, y, -1)
+                            continue
                         }
-                        if !found.ahead.isFinite { found = settle(line, from: seed) }
+                        // Seed from pure rotation, which is exact when the head has not translated.
+                        let turned = 1 / max(0.005, sample(line.x / line.z, line.y / line.z))
+                        let seed = max(0.05, (turned - step.z) / line.z)
+                        var found = settle(line, from: seed)
+                        if moved {
+                            // Head translation can cause nearby geometry to occlude the rotation-seeded ray;
+                            // probe several closer starting distances and keep the nearest consistent hit.
+                            let consistent = found.miss <= 0.15
+                            // Only run fixed-point iteration from a probe distance if the old depth map is
+                            // significantly closer at that point than the rotation-seeded hit.
+                            let behind = consistent ? step.z + line.z * found.ahead : Float.infinity
+                            if !consistent { found.ahead = .infinity }
+                            @inline(__always) func probe(_ start: Float) -> Bool {
+                                if consistent {
+                                    guard start < found.ahead else { return false }
+                                    let z = step.z + line.z * start
+                                    guard z > 0.05 else { return true }
+                                    let was = 1 / max(0.005, sample((step.x + line.x * start) / z, (step.y + line.y * start) / z))
+                                    guard was < 0.9 * behind else { return true }
+                                }
+                                let other = settle(line, from: start)
+                                if other.miss <= 0.15, other.ahead < found.ahead { found = other }
+                                return true
+                            }
+                            if probe(probes.0), probe(probes.1), probe(probes.2), probe(probes.3) { _ = probe(probes.4) }
+                            if !found.ahead.isFinite { found = settle(line, from: seed) }
+                        }
+                        dst[rowOffset + column] = (found.across, found.up, 1 / found.ahead)
                     }
-                    out[row * columns + column] = (found.across, found.up, 1 / found.ahead)
                 }
             }
         }
@@ -384,7 +399,15 @@ extension DepthField {
         else { return newer }
         let weight = max(0, min(1, weight))
         var out = newer
-        for index in out.nearness.indices { out.nearness[index] = nearness[index] + (newer.nearness[index] - nearness[index]) * weight }
+        let count = out.nearness.count
+        nearness.withUnsafeBufferPointer { oldBuf in
+            newer.nearness.withUnsafeBufferPointer { newBuf in
+                out.nearness.withUnsafeMutableBufferPointer { dstBuf in
+                    guard let old = oldBuf.baseAddress, let new = newBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                    for index in 0..<count { dst[index] = old[index] + (new[index] - old[index]) * weight }
+                }
+            }
+        }
         return out
     }
 
@@ -403,17 +426,21 @@ extension DepthField {
         let aside = (eye == .left ? -0.5 : 0.5) * apart
         let wide = (window.right - window.left) / Float(columns), tall = (window.up - window.down) / Float(rows)
         nearness.withUnsafeBufferPointer { values in
-            let sample = Sampler(values.baseAddress!, columns: columns, rows: rows, window: window)
-            for row in 0..<rows {
-                let up = window.up - (Float(row) + 0.5) * tall
-                for column in 0..<columns {
-                    let across = window.left + (Float(column) + 0.5) * wide
-                    // Run the same parallax search as `nearness(seenBy:across:up:)`, seeding from the nearest candidate before iterating.
-                    var found = max(max(sample(across, up), sample(across + aside, up)),
-                                    max(sample(across + aside * 2, up), sample(across + aside * DepthField.range.upperBound, up)))
-                    found = sample(across + aside * found, up)
-                    found = sample(across + aside * found, up)
-                    out.nearness[row * columns + column] = max(DepthField.range.lowerBound, min(DepthField.range.upperBound, found))
+            out.nearness.withUnsafeMutableBufferPointer { outBuf in
+                guard let dst = outBuf.baseAddress else { return }
+                let sample = Sampler(values.baseAddress!, columns: columns, rows: rows, window: window)
+                for row in 0..<rows {
+                    let up = window.up - (Float(row) + 0.5) * tall
+                    let rowOffset = row * columns
+                    for column in 0..<columns {
+                        let across = window.left + (Float(column) + 0.5) * wide
+                        // Run the same parallax search as `nearness(seenBy:across:up:)`, seeding from the nearest candidate before iterating.
+                        var found = max(max(sample(across, up), sample(across + aside, up)),
+                                        max(sample(across + aside * 2, up), sample(across + aside * DepthField.range.upperBound, up)))
+                        found = sample(across + aside * found, up)
+                        found = sample(across + aside * found, up)
+                        dst[rowOffset + column] = max(DepthField.range.lowerBound, min(DepthField.range.upperBound, found))
+                    }
                 }
             }
         }
@@ -550,74 +577,97 @@ public struct StereoMatcher {
         else { return [Reading](repeating: none, count: columns * rows) }
         let most = max(2, min(width / 3, Int((nearest * pair.pixelsPerNearness).rounded(.up))))
         var out = [Reading](repeating: none, count: columns * rows)
-        // Precompute sample offsets within the patch and total sample count.
-        let offsets = Swift.stride(from: -reach, through: reach, by: stride).map { $0 }
-        let times = Int32(offsets.count * offsets.count), compared = Float(times)
+        let offsetCount = (2 * reach) / stride + 1
+        let times = Int32(offsetCount * offsetCount), compared = Float(times)
+        let scale = compared * compared
         var costs = [Float](repeating: .infinity, count: most + 1)
 
-        pair.left.pixels.withUnsafeBufferPointer { left in
-            pair.right.pixels.withUnsafeBufferPointer { right in
-                for row in 0..<rows {
-                    let cy = Int((Float(row) + 0.5) / Float(rows) * Float(height))
-                    guard cy - reach >= max(pair.leftCovered.y.lowerBound, pair.rightCovered.y.lowerBound),
-                          cy + reach < min(pair.leftCovered.y.upperBound, pair.rightCovered.y.upperBound)
-                    else { continue }
-                    for column in 0..<columns {
-                        if let wanted, !wanted[row * columns + column] { continue }
-                        let cx = Int((Float(column) + 0.5) / Float(columns) * Float(width))
-                        // Split integer disparity `shift` symmetrically around the cyclopean cell center (`+shift/2` in left, `-shift/2` in right).
-                        var best = -1
-                        for shift in 0...most {
-                            costs[shift] = .infinity
-                            let lx = cx + (shift + 1) / 2, rx = cx - shift / 2
-                            guard lx - reach >= pair.leftCovered.x.lowerBound, lx + reach < pair.leftCovered.x.upperBound,
-                                  rx - reach >= pair.rightCovered.x.lowerBound, rx + reach < pair.rightCovered.x.upperBound
-                            else { continue }
-                            // Subtract each patch's mean luma so per-eye exposure or tint differences don't penalize matches.
-                            // Multiply each sample by `times` and subtract `sum` to keep the inner loop in exact integer math.
-                            var sumLeft: Int32 = 0, sumRight: Int32 = 0
-                            for dy in offsets {
-                                let l = (cy + dy) * width + lx, r = (cy + dy) * width + rx
-                                for dx in offsets {
-                                    sumLeft &+= Int32(left[l + dx])
-                                    sumRight &+= Int32(right[r + dx])
+        pair.left.pixels.withUnsafeBufferPointer { leftBuf in
+            pair.right.pixels.withUnsafeBufferPointer { rightBuf in
+                costs.withUnsafeMutableBufferPointer { costBuf in
+                    out.withUnsafeMutableBufferPointer { outBuf in
+                        guard let lp = leftBuf.baseAddress, let rp = rightBuf.baseAddress,
+                              let cp = costBuf.baseAddress, let op = outBuf.baseAddress else { return }
+                        let step = self.stride, r = self.reach
+                        let leftMinX = pair.leftCovered.x.lowerBound, leftMaxX = pair.leftCovered.x.upperBound
+                        let rightMinX = pair.rightCovered.x.lowerBound, rightMaxX = pair.rightCovered.x.upperBound
+                        let minY = max(pair.leftCovered.y.lowerBound, pair.rightCovered.y.lowerBound)
+                        let maxY = min(pair.leftCovered.y.upperBound, pair.rightCovered.y.upperBound)
+                        for row in 0..<rows {
+                            let cy = Int((Float(row) + 0.5) / Float(rows) * Float(height))
+                            guard cy - r >= minY, cy + r < maxY else { continue }
+                            let rowOffset = row * columns
+                            for column in 0..<columns {
+                                if let wanted, !wanted[rowOffset + column] { continue }
+                                let cx = Int((Float(column) + 0.5) / Float(columns) * Float(width))
+                                // Split integer disparity `shift` symmetrically around the cyclopean cell center (`+shift/2` in left, `-shift/2` in right).
+                                var best = -1
+                                for shift in 0...most {
+                                    cp[shift] = .infinity
+                                    let lx = cx + (shift + 1) / 2, rx = cx - shift / 2
+                                    guard lx - r >= leftMinX, lx + r < leftMaxX,
+                                          rx - r >= rightMinX, rx + r < rightMaxX
+                                    else { continue }
+                                    // Subtract each patch's mean luma so per-eye exposure or tint differences don't penalize matches.
+                                    // Multiply each sample by `times` and subtract `sum` to keep the inner loop in exact integer math.
+                                    var sumLeft: Int32 = 0, sumRight: Int32 = 0
+                                    var dy = -r
+                                    while dy <= r {
+                                        let l = (cy + dy) * width + lx, rr = (cy + dy) * width + rx
+                                        var dx = -r
+                                        while dx <= r {
+                                            sumLeft &+= Int32(lp[l + dx])
+                                            sumRight &+= Int32(rp[rr + dx])
+                                            dx += step
+                                        }
+                                        dy += step
+                                    }
+                                    var unlike: Int32 = 0, variedLeft: Int32 = 0, variedRight: Int32 = 0
+                                    dy = -r
+                                    while dy <= r {
+                                        let l = (cy + dy) * width + lx, rr = (cy + dy) * width + rx
+                                        var dx = -r
+                                        while dx <= r {
+                                            let a = Int32(lp[l + dx]) &* times &- sumLeft
+                                            let b = Int32(rp[rr + dx]) &* times &- sumRight
+                                            unlike &+= abs(a &- b)
+                                            variedLeft &+= abs(a)
+                                            variedRight &+= abs(b)
+                                            dx += step
+                                        }
+                                        dy += step
+                                    }
+                                    let cost = (Float(unlike) / scale) / (Float(variedLeft &+ variedRight) / (2 * scale) + grain)
+                                    cp[shift] = cost
+                                    if best < 0 || cost < cp[best] { best = shift }
                                 }
-                            }
-                            var unlike: Int32 = 0, variedLeft: Int32 = 0, variedRight: Int32 = 0
-                            for dy in offsets {
-                                let l = (cy + dy) * width + lx, r = (cy + dy) * width + rx
-                                for dx in offsets {
-                                    let a = Int32(left[l + dx]) &* times &- sumLeft, b = Int32(right[r + dx]) &* times &- sumRight
-                                    unlike &+= abs(a &- b)
-                                    variedLeft &+= abs(a)
-                                    variedRight &+= abs(b)
+                                guard best >= 0 else { continue }
+                                // Accept the match only if its cost beats the mean across all shifts and has no close non-adjacent competitor.
+                                var total: Float = 0, tried = 0, rival = Float.infinity
+                                for shift in 0...most {
+                                    let c = cp[shift]
+                                    if c.isFinite {
+                                        total += c
+                                        tried += 1
+                                        if abs(shift - best) > 2 { rival = min(rival, c) }
+                                    }
                                 }
+                                guard tried >= 4 else { continue }
+                                let typical = total / Float(tried)
+                                let bestCost = cp[best]
+                                let margin = typical - bestCost
+                                guard margin > distinct.least, rival - bestCost > 0.35 * margin else { continue }
+                                // Refine the integer disparity to sub-pixel precision by fitting a parabola through the two neighboring costs.
+                                var shift = Float(best)
+                                if best > 0, best < most, cp[best - 1].isFinite, cp[best + 1].isFinite {
+                                    let before = cp[best - 1], after = cp[best + 1], bend = before + after - 2 * bestCost
+                                    if bend > 1e-6 { shift += max(-0.5, min(0.5, (before - after) / (2 * bend))) }
+                                }
+                                op[rowOffset + column] = Reading(
+                                    nearness: max(0, shift) / pair.pixelsPerNearness,
+                                    trust: min(1, (margin - distinct.least) / (distinct.full - distinct.least)))
                             }
-                            let scale = compared * compared
-                            costs[shift] = (Float(unlike) / scale) / (Float(variedLeft &+ variedRight) / (2 * scale) + grain)
-                            if best < 0 || costs[shift] < costs[best] { best = shift }
                         }
-                        guard best >= 0 else { continue }
-                        // Accept the match only if its cost beats the mean across all shifts and has no close non-adjacent competitor.
-                        var total: Float = 0, tried = 0, rival = Float.infinity
-                        for shift in 0...most where costs[shift].isFinite {
-                            total += costs[shift]
-                            tried += 1
-                            if abs(shift - best) > 2 { rival = min(rival, costs[shift]) }
-                        }
-                        guard tried >= 4 else { continue }
-                        let typical = total / Float(tried)
-                        let margin = typical - costs[best]
-                        guard margin > distinct.least, rival - costs[best] > 0.35 * margin else { continue }
-                        // Refine the integer disparity to sub-pixel precision by fitting a parabola through the two neighboring costs.
-                        var shift = Float(best)
-                        if best > 0, best < most, costs[best - 1].isFinite, costs[best + 1].isFinite {
-                            let before = costs[best - 1], after = costs[best + 1], bend = before + after - 2 * costs[best]
-                            if bend > 1e-6 { shift += max(-0.5, min(0.5, (before - after) / (2 * bend))) }
-                        }
-                        out[row * columns + column] = Reading(
-                            nearness: max(0, shift) / pair.pixelsPerNearness,
-                            trust: min(1, (margin - distinct.least) / (distinct.full - distinct.least)))
                     }
                 }
             }
@@ -896,65 +946,86 @@ public struct DepthSmoother {
             }
             firstFrom[row * (columns + 1) + columns] = packedColumn.count
         }
-        gauss.withUnsafeBufferPointer { gauss in
-        packedColumn.withUnsafeBufferPointer { packedColumn in
-            packedTrust.withUnsafeBufferPointer { packedTrust in
-                packedValue.withUnsafeBufferPointer { packedValue in
-                    for index in 0..<before.count where kept[index].trust == 0 {
-                        let row = index / columns, column = index % columns
-                        let firstRow = max(0, row - fillReach), lastRow = min(rows - 1, row + fillReach)
-                        let firstColumn = max(0, column - fillReach), lastColumn = min(columns - 1, column + fillReach)
-                        // First, find the highest-weighted confident neighbor to set the reference depth `surface`
-                        // for this cell, breaking ties by row-major order.
-                        var strongest: Float = 0, surface: Float = 0
-                        for r in firstRow...lastRow {
-                            let table = (r - row + fillReach) * span + fillReach - column
-                            for entry in firstFrom[r * (columns + 1) + firstColumn]..<firstFrom[r * (columns + 1) + lastColumn + 1] {
-                                let share = packedTrust[entry] * gauss[table + Int(packedColumn[entry])]
-                                if share > strongest {
-                                    strongest = share
-                                    surface = packedValue[entry]
+        gauss.withUnsafeBufferPointer { gaussBuf in
+        packedColumn.withUnsafeBufferPointer { packedColumnBuf in
+            packedTrust.withUnsafeBufferPointer { packedTrustBuf in
+                packedValue.withUnsafeBufferPointer { packedValueBuf in
+                    firstFrom.withUnsafeBufferPointer { firstFromBuf in
+                        kept.withUnsafeBufferPointer { keptBuf in
+                            before.withUnsafeBufferPointer { beforeBuf in
+                                trust.withUnsafeBufferPointer { trustBuf in
+                                    field.nearness.withUnsafeMutableBufferPointer { dstBuf in
+                                        guard let gauss = gaussBuf.baseAddress, let packedColumn = packedColumnBuf.baseAddress,
+                                              let packedTrust = packedTrustBuf.baseAddress, let packedValue = packedValueBuf.baseAddress,
+                                              let firstFrom = firstFromBuf.baseAddress, let keptPtr = keptBuf.baseAddress,
+                                              let beforePtr = beforeBuf.baseAddress, let trustPtr = trustBuf.baseAddress,
+                                              let dst = dstBuf.baseAddress else { return }
+                                        let total = beforeBuf.count
+                                        let rowStride = columns + 1
+                                        for index in 0..<total where keptPtr[index].trust == 0 {
+                                            let row = index / columns, column = index % columns
+                                            let firstRow = max(0, row - fillReach), lastRow = min(rows - 1, row + fillReach)
+                                            let firstColumn = max(0, column - fillReach), lastColumn = min(columns - 1, column + fillReach)
+                                            // First, find the highest-weighted confident neighbor to set the reference depth `surface`
+                                            // for this cell, breaking ties by row-major order.
+                                            var strongest: Float = 0, surface: Float = 0
+                                            for r in firstRow...lastRow {
+                                                let table = (r - row + fillReach) * span + fillReach - column
+                                                let startEntry = firstFrom[r * rowStride + firstColumn]
+                                                let endEntry = firstFrom[r * rowStride + lastColumn + 1]
+                                                for entry in startEntry..<endEntry {
+                                                    let share = packedTrust[entry] * gauss[table + Int(packedColumn[entry])]
+                                                    if share > strongest {
+                                                        strongest = share
+                                                        surface = packedValue[entry]
+                                                    }
+                                                }
+                                            }
+                                            var target = DepthSmoother.far
+                                            if strongest > 0 {
+                                                // Next, accumulate the weighted least-squares plane fit over neighbors that match `surface`.
+                                                var w: Float = 0, wx: Float = 0, wy: Float = 0, wxx: Float = 0, wxy: Float = 0, wyy: Float = 0
+                                                var wn: Float = 0, wxn: Float = 0, wyn: Float = 0, least = Float.infinity, most = -Float.infinity, count = 0
+                                                let tolerance = max(0.12, 0.35 * surface)
+                                                for r in firstRow...lastRow {
+                                                    let table = (r - row + fillReach) * span + fillReach - column
+                                                    let y = Float(r - row) * perCell
+                                                    let startEntry = firstFrom[r * rowStride + firstColumn]
+                                                    let endEntry = firstFrom[r * rowStride + lastColumn + 1]
+                                                    for entry in startEntry..<endEntry {
+                                                        let c = Int(packedColumn[entry]), n = packedValue[entry]
+                                                        let share = packedTrust[entry] * gauss[table + c]
+                                                        // Inline `alike(n, surface)` using the precomputed `tolerance` so most neighbors only need one comparison.
+                                                        guard share > 0, abs(n - surface) <= tolerance || abs(n - surface) <= 0.35 * n else { continue }
+                                                        let x = Float(c - column) * perCell
+                                                        w += share; wx += share * x; wy += share * y
+                                                        wxx += share * x * x; wxy += share * x * y; wyy += share * y * y
+                                                        wn += share * n; wxn += share * x * n; wyn += share * y * n
+                                                        least = min(least, n); most = max(most, n)
+                                                        count += 1
+                                                    }
+                                                }
+                                                if count >= 3, w > 0.05 {
+                                                    // Evaluate the weighted plane fit `n = a + b*x + c*y` at the cell center `(x = 0, y = 0)`, which equals `a`.
+                                                    let det = w * (wxx * wyy - wxy * wxy) - wx * (wx * wyy - wxy * wy) + wy * (wx * wxy - wxx * wy)
+                                                    var fitted = wn / w
+                                                    if abs(det) > 1e-4 * w * w * w {
+                                                        fitted = (wn * (wxx * wyy - wxy * wxy) - wx * (wxn * wyy - wxy * wyn) + wy * (wxn * wxy - wxx * wyn)) / det
+                                                    }
+                                                    // Clamp plane extrapolation to stay near the observed neighbor range.
+                                                    fitted = max(least * 0.8, min(most * 1.2, fitted))
+                                                    // Measure how one-sided the neighbor distribution is via the weighted centroid offset (in cells).
+                                                    let aside = ((wx / w) * (wx / w) + (wy / w) * (wy / w)).squareRoot()
+                                                    let among = max(0, min(1, 2 - aside)) * min(1, w / fillEnough)
+                                                    target = fitted * among + DepthSmoother.far * (1 - among)
+                                                }
+                                            }
+                                            dst[index] += (target - beforePtr[index]) * (1 - trustPtr[index]) * filling
+                                        }
+                                    }
                                 }
                             }
                         }
-                        var target = DepthSmoother.far
-                        if strongest > 0 {
-                            // Next, accumulate the weighted least-squares plane fit over neighbors that match `surface`.
-                            var w: Float = 0, wx: Float = 0, wy: Float = 0, wxx: Float = 0, wxy: Float = 0, wyy: Float = 0
-                            var wn: Float = 0, wxn: Float = 0, wyn: Float = 0, least = Float.infinity, most = -Float.infinity, count = 0
-                            let tolerance = max(0.12, 0.35 * surface)
-                            for r in firstRow...lastRow {
-                                let table = (r - row + fillReach) * span + fillReach - column
-                                let y = Float(r - row) * perCell
-                                for entry in firstFrom[r * (columns + 1) + firstColumn]..<firstFrom[r * (columns + 1) + lastColumn + 1] {
-                                    let c = Int(packedColumn[entry]), n = packedValue[entry]
-                                    let share = packedTrust[entry] * gauss[table + c]
-                                    // Inline `alike(n, surface)` using the precomputed `tolerance` so most neighbors only need one comparison.
-                                    guard share > 0, abs(n - surface) <= tolerance || abs(n - surface) <= 0.35 * n else { continue }
-                                    let x = Float(c - column) * perCell
-                                    w += share; wx += share * x; wy += share * y
-                                    wxx += share * x * x; wxy += share * x * y; wyy += share * y * y
-                                    wn += share * n; wxn += share * x * n; wyn += share * y * n
-                                    least = min(least, n); most = max(most, n)
-                                    count += 1
-                                }
-                            }
-                            if count >= 3, w > 0.05 {
-                                // Evaluate the weighted plane fit `n = a + b*x + c*y` at the cell center `(x = 0, y = 0)`, which equals `a`.
-                                let det = w * (wxx * wyy - wxy * wxy) - wx * (wx * wyy - wxy * wy) + wy * (wx * wxy - wxx * wy)
-                                var fitted = wn / w
-                                if abs(det) > 1e-4 * w * w * w {
-                                    fitted = (wn * (wxx * wyy - wxy * wxy) - wx * (wxn * wyy - wxy * wyn) + wy * (wxn * wxy - wxx * wyn)) / det
-                                }
-                                // Clamp plane extrapolation to stay near the observed neighbor range.
-                                fitted = max(least * 0.8, min(most * 1.2, fitted))
-                                // Measure how one-sided the neighbor distribution is via the weighted centroid offset (in cells).
-                                let aside = ((wx / w) * (wx / w) + (wy / w) * (wy / w)).squareRoot()
-                                let among = max(0, min(1, 2 - aside)) * min(1, w / fillEnough)
-                                target = fitted * among + DepthSmoother.far * (1 - among)
-                            }
-                        }
-                        field.nearness[index] += (target - before[index]) * (1 - trust[index]) * filling
                     }
                 }
             }
@@ -964,21 +1035,27 @@ public struct DepthSmoother {
         // Apply a 3x3 tent blur (center weight 4, axial neighbors 2, diagonal neighbors 1), skipping
         // neighbors across a depth discontinuity so foreground edges stay sharp.
         var smooth = field
-        field.nearness.withUnsafeBufferPointer { values in
-            for row in 0..<rows {
-                for column in 0..<columns {
-                    let mine = values[row * columns + column]
-                    var sum: Float = 0, weight: Float = 0
-                    for r in max(0, row - 1)...min(rows - 1, row + 1) {
-                        for c in max(0, column - 1)...min(columns - 1, column + 1) {
-                            let other = values[r * columns + c]
-                            guard alike(other, mine) else { continue }
-                            let share: Float = (r == row ? 2 : 1) * (c == column ? 2 : 1)
-                            sum += other * share
-                            weight += share
+        field.nearness.withUnsafeBufferPointer { valBuf in
+            smooth.nearness.withUnsafeMutableBufferPointer { dstBuf in
+                guard let values = valBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                for row in 0..<rows {
+                    let rowOffset = row * columns
+                    for column in 0..<columns {
+                        let mine = values[rowOffset + column]
+                        var sum: Float = 0, weight: Float = 0
+                        for r in max(0, row - 1)...min(rows - 1, row + 1) {
+                            let rOffset = r * columns
+                            let ry: Float = r == row ? 2 : 1
+                            for c in max(0, column - 1)...min(columns - 1, column + 1) {
+                                let other = values[rOffset + c]
+                                guard alike(other, mine) else { continue }
+                                let share = ry * (c == column ? 2 : 1)
+                                sum += other * share
+                                weight += share
+                            }
                         }
+                        dst[rowOffset + column] = sum / weight
                     }
-                    smooth.nearness[row * columns + column] = sum / weight
                 }
             }
         }

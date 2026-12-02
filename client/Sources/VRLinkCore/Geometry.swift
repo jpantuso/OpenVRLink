@@ -159,8 +159,9 @@ public struct Frustum {
     /// Projects a world-space point into clip space `(x, y, z, w)` from `eye` through
     /// this frustum. Normalized device depth runs from 0 at `near` to 1 at `far`,
     /// or from 1 at `near` to 0 at `far` when `reversed` is true (as used on visionOS).
+    @inlinable
     public func project(_ point: Vec3, from eye: Pose, near: Float = 0.05, far: Float = 100,
-                        reversed: Bool = false) -> [Float] {
+                        reversed: Bool = false) -> SIMD4<Float> {
         let p = eye.local(point)                 // p.z is meters in front of the eye
         let x = (2 * p.x - (right + left) * p.z) / (right - left)
         let y = (2 * p.y - (up + down) * p.z) / (up - down)
@@ -171,7 +172,7 @@ public struct Frustum {
         } else {
             z = reversed ? near * (far - p.z) / (far - near) : far * (p.z - near) / (far - near)
         }
-        return [x, y, z, p.z]
+        return SIMD4<Float>(x, y, z, p.z)
     }
 }
 

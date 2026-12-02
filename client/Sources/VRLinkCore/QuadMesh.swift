@@ -42,43 +42,93 @@ public struct QuadMesh {
     /// are pre-multiplied by each vertex's forward distance (`ahead`), and the fragment shader divides the
     /// interpolated UVs by the interpolated `ahead` value. Flat quads use `ahead = 1` at every vertex.
     public init(_ quads: [Quad], from view: EyeView, near: Float = 0.05, far: Float = 100, yDown: Bool) {
+        var totalFloats = 0, totalIndices = 0
+        for quad in quads {
+            let columns = quad.grid?.columns ?? 1, rows = quad.grid?.rows ?? 1
+            totalFloats += (columns + 1) * (rows + 1) * QuadMesh.floatsPerVertex
+            totalIndices += columns * rows * 6
+        }
+        vertices.reserveCapacity(totalFloats)
+        indices.reserveCapacity(totalIndices)
+        draws.reserveCapacity(quads.count)
         for quad in quads {
             let columns = quad.grid?.columns ?? 1, rows = quad.grid?.rows ?? 1
             let firstVertex = vertices.count / QuadMesh.floatsPerVertex
-            for row in 0...rows {
-                let down = Float(row) / Float(rows)
-                for column in 0...columns {
-                    let across = Float(column) / Float(columns)
-                    let point: Vec3
-                    var ahead: Float = 1
-                    if let grid = quad.grid {
-                        point = grid.points[row * (columns + 1) + column]
-                        ahead = grid.ahead[row * (columns + 1) + column]
-                    } else {
-                        let top = quad.corners[0] * (1 - across) + quad.corners[1] * across
-                        let bottom = quad.corners[2] * (1 - across) + quad.corners[3] * across
-                        point = top * (1 - down) + bottom * down
+            let vertexCount = (columns + 1) * (rows + 1)
+            let invCols = 1 / Float(columns), invRows = 1 / Float(rows)
+            let atlasWide = quad.atlasRight - quad.atlasLeft, atlasTall = quad.atlasBottom - quad.atlasTop
+            let alphaLeft = quad.alpha?.left ?? 0, alphaTop = quad.alpha?.top ?? 0
+            let alphaWide = (quad.alpha?.right ?? 0) - alphaLeft, alphaTall = (quad.alpha?.bottom ?? 0) - alphaTop
+            let quadVertices = [Float](unsafeUninitializedCapacity: vertexCount * QuadMesh.floatsPerVertex) { buf, outCount in
+                guard let dst = buf.baseAddress else { return }
+                var write = 0
+                @inline(__always) func emit(_ point: Vec3, _ ahead: Float, _ across: Float, _ down: Float) {
+                    let clip = view.frustum.project(point, from: view.eye, near: near, far: far)
+                    dst[write] = clip.x
+                    dst[write + 1] = yDown ? -clip.y : clip.y
+                    dst[write + 2] = clip.z
+                    dst[write + 3] = clip.w
+                    dst[write + 4] = (quad.atlasLeft + atlasWide * across) * ahead
+                    dst[write + 5] = (quad.atlasTop + atlasTall * down) * ahead
+                    dst[write + 6] = (alphaLeft + alphaWide * across) * ahead
+                    dst[write + 7] = (alphaTop + alphaTall * down) * ahead
+                    dst[write + 8] = across * ahead
+                    dst[write + 9] = down * ahead
+                    dst[write + 10] = ahead
+                    write += 11
+                }
+                if let grid = quad.grid {
+                    grid.points.withUnsafeBufferPointer { pts in
+                        grid.ahead.withUnsafeBufferPointer { ahs in
+                            guard let p = pts.baseAddress, let a = ahs.baseAddress else { return }
+                            var idx = 0
+                            for row in 0...rows {
+                                let down = Float(row) * invRows
+                                for column in 0...columns {
+                                    emit(p[idx], a[idx], Float(column) * invCols, down)
+                                    idx += 1
+                                }
+                            }
+                        }
                     }
-                    var clip = view.frustum.project(point, from: view.eye, near: near, far: far)
-                    if yDown { clip[1] = -clip[1] }
-                    vertices += clip
-                    vertices.append((quad.atlasLeft + (quad.atlasRight - quad.atlasLeft) * across) * ahead)
-                    vertices.append((quad.atlasTop + (quad.atlasBottom - quad.atlasTop) * down) * ahead)
-                    vertices.append((quad.alpha.map { $0.left + ($0.right - $0.left) * across } ?? 0) * ahead)
-                    vertices.append((quad.alpha.map { $0.top + ($0.bottom - $0.top) * down } ?? 0) * ahead)
-                    vertices.append(across * ahead)
-                    vertices.append(down * ahead)
-                    vertices.append(ahead)
+                } else {
+                    let c0 = quad.corners[0], c1 = quad.corners[1], c2 = quad.corners[2], c3 = quad.corners[3]
+                    for row in 0...rows {
+                        let down = Float(row) * invRows
+                        for column in 0...columns {
+                            let across = Float(column) * invCols
+                            let top = c0 * (1 - across) + c1 * across
+                            let bottom = c2 * (1 - across) + c3 * across
+                            emit(top * (1 - down) + bottom * down, 1, across, down)
+                        }
+                    }
                 }
+                outCount = write
             }
+            vertices.append(contentsOf: quadVertices)
             let firstIndex = indices.count
-            for row in 0..<rows {
-                for column in 0..<columns {
-                    let topLeft = UInt16(row * (columns + 1) + column), bottomLeft = topLeft + UInt16(columns + 1)
-                    indices += [topLeft, bottomLeft, topLeft + 1, topLeft + 1, bottomLeft, bottomLeft + 1]
+            let indexCount = columns * rows * 6
+            let quadIndices = [UInt16](unsafeUninitializedCapacity: indexCount) { buf, outCount in
+                guard let dst = buf.baseAddress else { return }
+                var write = 0
+                let stride = UInt16(columns + 1)
+                for row in 0..<rows {
+                    let rowStart = UInt16(row) * stride
+                    for column in 0..<columns {
+                        let topLeft = rowStart + UInt16(column), bottomLeft = topLeft + stride
+                        dst[write] = topLeft
+                        dst[write + 1] = bottomLeft
+                        dst[write + 2] = topLeft + 1
+                        dst[write + 3] = topLeft + 1
+                        dst[write + 4] = bottomLeft
+                        dst[write + 5] = bottomLeft + 1
+                        write += 6
+                    }
                 }
+                outCount = write
             }
-            draws.append(Draw(firstIndex: firstIndex, indexCount: indices.count - firstIndex, firstVertex: firstVertex,
+            indices.append(contentsOf: quadIndices)
+            draws.append(Draw(firstIndex: firstIndex, indexCount: indexCount, firstVertex: firstVertex,
                               feather: quad.feather, fill: quad.fill, picture: quad.picture, alphaPicture: quad.alpha?.picture,
                               covered: quad.covered))
         }

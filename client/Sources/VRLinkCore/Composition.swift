@@ -324,17 +324,33 @@ public enum Composition {
                 max(1, min(mostCells, Int(((frusta.map(extent).max() ?? 0) / cell).rounded(.up))))
             }
             let columns = cells { $0.right - $0.left }, rows = cells { $0.up - $0.down }
-            var grid = Quad.Grid(columns: columns, rows: rows, points: [], ahead: [])
-            for row in 0...rows {
-                let up = tile.frustum.up - (tile.frustum.up - tile.frustum.down) * Float(row) / Float(rows)
-                for column in 0...columns {
-                    let across = tile.frustum.left + (tile.frustum.right - tile.frustum.left) * Float(column) / Float(columns)
-                    let ahead = 1 / max(DepthField.range.lowerBound, min(DepthField.range.upperBound, seen.nearness(across: across, up: up)))
-                    grid.points.append(view.eye.position + (view.eye.forward + view.eye.right * across + view.eye.up * up) * ahead)
-                    grid.ahead.append(ahead)
+            let vertexCount = (columns + 1) * (rows + 1)
+            let invCols = 1 / Float(columns), invRows = 1 / Float(rows)
+            let minNear = DepthField.range.lowerBound, maxNear = DepthField.range.upperBound
+            var points = [Vec3](unsafeUninitializedCapacity: vertexCount) { _, initialized in initialized = 0 }
+            var aheadValues = [Float](unsafeUninitializedCapacity: vertexCount) { _, initialized in initialized = 0 }
+            seen.nearness.withUnsafeBufferPointer { values in
+                let sample = DepthField.Sampler(values.baseAddress!, columns: seen.columns, rows: seen.rows, window: seen.window)
+                points = [Vec3](unsafeUninitializedCapacity: vertexCount) { pBuf, pCount in
+                    aheadValues = [Float](unsafeUninitializedCapacity: vertexCount) { aBuf, aCount in
+                        guard let pOut = pBuf.baseAddress, let aOut = aBuf.baseAddress else { return }
+                        var idx = 0
+                        for row in 0...rows {
+                            let up = tile.frustum.up - (tile.frustum.up - tile.frustum.down) * Float(row) * invRows
+                            for column in 0...columns {
+                                let across = tile.frustum.left + (tile.frustum.right - tile.frustum.left) * Float(column) * invCols
+                                let ahead = 1 / max(minNear, min(maxNear, sample(across, up)))
+                                pOut[idx] = view.eye.position + (view.eye.forward + view.eye.right * across + view.eye.up * up) * ahead
+                                aOut[idx] = ahead
+                                idx += 1
+                            }
+                        }
+                        aCount = vertexCount
+                    }
+                    pCount = vertexCount
                 }
             }
-            quad.grid = grid
+            quad.grid = Quad.Grid(columns: columns, rows: rows, points: points, ahead: aheadValues)
             return quad
         }
     }
