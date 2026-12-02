@@ -54,6 +54,26 @@ enum FEC {
     }()
 
     private static func xor<Source: Sequence>(_ target: inout Bytes, _ source: Source) where Source.Element == UInt8 {
+        let done: Void? = source.withContiguousStorageIfAvailable { src in
+            guard let srcBase = src.baseAddress else { return }
+            let count = min(target.count, src.count)
+            target.withUnsafeMutableBytes { dstRaw in
+                guard let dstBase = dstRaw.baseAddress else { return }
+                let srcRaw = UnsafeRawPointer(srcBase)
+                let words = count / 8
+                for i in 0..<words {
+                    let offset = i * 8
+                    let a = dstBase.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                    let b = srcRaw.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                    dstBase.storeBytes(of: a ^ b, toByteOffset: offset, as: UInt64.self)
+                }
+                let dstBytes = dstBase.assumingMemoryBound(to: UInt8.self)
+                for i in (words * 8)..<count {
+                    dstBytes[i] ^= srcBase[i]
+                }
+            }
+        }
+        if done != nil { return }
         var index = 0
         for byte in source {
             target[index] ^= byte

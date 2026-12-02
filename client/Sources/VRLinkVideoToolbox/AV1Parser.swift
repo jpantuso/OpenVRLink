@@ -219,11 +219,10 @@ fileprivate let OBU_SEQUENCE_HEADER: UInt8 = 1
 
 /// Walk the input Data containing concatenated OBUs, returning the Range covering the *full* OBU (header + optional ext + optional size + payload)
 fileprivate func findSequenceHeaderOBURange(in data: UnsafeMutableBufferPointer<UInt8>) -> Range<Int>? {
-    let bytes = [UInt8](data)
+    guard let bytes = data.baseAddress else { return nil }
+    let count = data.count
     var i = 0
-    while i < bytes.count {
-        // header min 1 byte
-        if i >= bytes.count { break }
+    while i < count {
         let headerByte = bytes[i]
         let obuForbidden = (headerByte >> 7) & 0x1
         if obuForbidden != 0 {
@@ -237,34 +236,35 @@ fileprivate func findSequenceHeaderOBURange(in data: UnsafeMutableBufferPointer<
         var offset = i + 1
         if obuExtensionFlag == 1 {
             // extension byte present
-            guard offset < bytes.count else { break }
+            guard offset < count else { break }
             offset += 1
         }
 
         var payloadSize: Int? = nil
         if obuHasSize == 1 {
-            let (val, len) = readUnsignedLEB128(bytes: bytes, index: offset)
+            let (val, len) = readUnsignedLEB128(bytes: bytes, count: count, index: offset)
             if len == 0 { break } // malformed
+            guard val <= UInt64(count - offset) else { break }
             payloadSize = Int(val)
             offset += len
         } else {
             // no explicit size; scan for next OBU header (heuristic)
             var nextHeader: Int? = nil
             var scan = offset
-            while scan < bytes.count {
+            while scan < count {
                 if ((bytes[scan] >> 7) & 0x1) == 0 {
                     nextHeader = scan
                     break
                 }
                 scan += 1
             }
-            let endIndex = nextHeader ?? bytes.count
+            let endIndex = nextHeader ?? count
             payloadSize = endIndex - offset
         }
 
         guard let psize = payloadSize else { break }
         let obuTotalEnd = offset + psize
-        if obuTotalEnd > bytes.count { break }
+        if obuTotalEnd > count { break }
         let fullRange = i ..< obuTotalEnd
         if obuType == OBU_SEQUENCE_HEADER {
             return fullRange
@@ -276,20 +276,22 @@ fileprivate func findSequenceHeaderOBURange(in data: UnsafeMutableBufferPointer<
 
 /// Returns: (payloadRange, origObuHasSizeField, originalObuSlice (header+leb128+payload) if available)
 fileprivate func extractOBUPayloadInfo(in data: UnsafeMutableBufferPointer<UInt8>, obuRange: Range<Int>) throws -> (Range<Int>, Bool, UnsafeMutableBufferPointer<UInt8>) {
-    let bytes = [UInt8](data)
+    guard let bytes = data.baseAddress else { throw AV1FormatDescriptionError.parseFailed("empty OBU buffer") }
+    let count = data.count
     let start = obuRange.lowerBound
+    guard start < count else { throw AV1FormatDescriptionError.parseFailed("OBU start out of bounds") }
     let headerByte = bytes[start]
     let obuExtensionFlag = (headerByte >> 2) & 0x01
     let obuHasSize = (headerByte >> 1) & 0x01
 
     var offset = start + 1
     if obuExtensionFlag == 1 {
-        guard offset < bytes.count else { throw AV1FormatDescriptionError.parseFailed("missing extension byte") }
+        guard offset < count else { throw AV1FormatDescriptionError.parseFailed("missing extension byte") }
         offset += 1
     }
 
     if obuHasSize == 1 {
-        let (_, len) = readUnsignedLEB128(bytes: bytes, index: offset)
+        let (_, len) = readUnsignedLEB128(bytes: bytes, count: count, index: offset)
         if len == 0 { throw AV1FormatDescriptionError.parseFailed("malformed leb128 in OBU") }
         offset += len
         let payloadEnd = obuRange.upperBound
@@ -305,12 +307,12 @@ fileprivate func extractOBUPayloadInfo(in data: UnsafeMutableBufferPointer<UInt8
     }
 }
 
-// Read unsigned LEB128 from bytes[index...] returning (value,length).
-fileprivate func readUnsignedLEB128(bytes: [UInt8], index: Int) -> (UInt64, Int) {
+// Read unsigned LEB128 from bytes[index..<count] returning (value, length).
+fileprivate func readUnsignedLEB128(bytes: UnsafePointer<UInt8>, count: Int, index: Int) -> (UInt64, Int) {
     var value: UInt64 = 0
     var shift: UInt64 = 0
     var i = index
-    while i < bytes.count {
+    while i < count {
         let b = bytes[i]
         value |= UInt64(b & 0x7F) << shift
         if (b & 0x80) == 0 {

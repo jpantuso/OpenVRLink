@@ -23,6 +23,7 @@ public enum ReleaseNotes {
     // TODO: Remove these changes before App Store
 
     static let changes = [
+        Note("Optimized packet parsing, FEC, audio buffering, and bitstream scanning hot paths"),
         Note("Fixed connection lifecycle and network-switching race conditions"),
         Note("Improved network socket reliability, cancellation, and recovery from stalled connections"),
         Note("Hardened packet and stream parsing against malformed or truncated network data"),

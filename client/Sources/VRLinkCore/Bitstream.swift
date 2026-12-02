@@ -67,15 +67,16 @@ public enum AnnexB {
     /// Based on ALVR's visionOS client, which derives from WebRTC's NAL parser.
     // See also: https://webrtc.googlesource.com/src/+/refs/heads/main/sdk/objc/components/video_codec/nalu_rewriter.cc
     public static func units(in stream: UnsafeBufferPointer<UInt8>) -> [Unit] {
+        guard let base = stream.baseAddress else { return [] }
         var units: [Unit] = []
         let count = stream.count
         var index = 0
         while index + 2 < count {
-            if stream[index + 2] > 1 {
+            if base[index + 2] > 1 {
                 index += 3
-            } else if stream[index + 2] == 1, stream[index + 1] == 0, stream[index] == 0 {
+            } else if base[index + 2] == 1, base[index + 1] == 0, base[index] == 0 {
                 // A preceding zero byte indicates a 4-byte start code.
-                let long = index > 0 && stream[index - 1] == 0
+                let long = index > 0 && base[index - 1] == 0
                 let start = long ? index - 1 : index
                 if !units.isEmpty { units[units.count - 1].size = start - units[units.count - 1].payload }
                 units.append(Unit(startCode: start, startCodeLength: long ? 4 : 3, payload: index + 3, size: 0))

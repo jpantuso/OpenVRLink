@@ -43,14 +43,36 @@ public final class PlaybackBuffer {
             stored = kept
             overflows += 1
         }
-        var index = pcm.startIndex
-        var slot = (oldest + stored) % ring.count
-        for _ in 0..<min(arriving, ring.count - stored) {
-            ring[slot] = Int16(bitPattern: UInt16(pcm[index]) | UInt16(pcm[index + 1]) << 8)
-            index += 2
-            slot = slot + 1 == ring.count ? 0 : slot + 1
-            stored += 1
+        let toWrite = min(arriving, ring.count - stored)
+        guard toWrite > 0 else { return }
+        let slot = (oldest + stored) % ring.count
+        let first = min(toWrite, ring.count - slot)
+        let second = toWrite - first
+        #if _endian(little)
+        pcm.withUnsafeBytes { src in
+            guard let srcBase = src.baseAddress else { return }
+            ring.withUnsafeMutableBytes { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                let stride = MemoryLayout<Int16>.stride
+                memcpy(dstBase + slot * stride, srcBase, first * stride)
+                if second > 0 {
+                    memcpy(dstBase, srcBase + first * stride, second * stride)
+                }
+            }
         }
+        #else
+        var index = pcm.startIndex
+        var cursor = slot
+        ring.withUnsafeMutableBufferPointer { dst in
+            guard let dstBase = dst.baseAddress else { return }
+            for _ in 0..<toWrite {
+                dstBase[cursor] = Int16(bitPattern: UInt16(pcm[index]) | UInt16(pcm[index + 1]) << 8)
+                index += 2
+                cursor = cursor + 1 == ring.count ? 0 : cursor + 1
+            }
+        }
+        #endif
+        stored += toWrite
     }
 
     /// Fill `output` for the audio device
@@ -61,12 +83,22 @@ public final class PlaybackBuffer {
         guard playing, stored >= output.count else {
             if playing, stored > 0 { underruns += 1 }
             playing = false
-            for index in output.indices { output[index] = 0 }
+            if let dst = output.baseAddress, !output.isEmpty {
+                memset(dst, 0, output.count * MemoryLayout<Int16>.stride)
+            }
             return
         }
-        for index in output.indices {
-            output[index] = ring[oldest]
-            oldest = oldest + 1 == ring.count ? 0 : oldest + 1
+        if let dst = output.baseAddress, !output.isEmpty {
+            let first = min(output.count, ring.count - oldest)
+            let second = output.count - first
+            ring.withUnsafeBufferPointer { src in
+                guard let srcBase = src.baseAddress else { return }
+                dst.update(from: srcBase + oldest, count: first)
+                if second > 0 {
+                    (dst + first).update(from: srcBase, count: second)
+                }
+            }
+            oldest = (oldest + output.count) % ring.count
         }
         stored -= output.count
     }
@@ -131,7 +163,7 @@ final class AudioReceiver {
         // The two data packets have lengths max = parity length and min = shorterLength.
         let length = other.count == parity.payload.count ? parity.shorterLength : parity.payload.count
         var out = Bytes(parity.payload)
-        for (index, byte) in other.prefix(out.count).enumerated() { out[index] ^= byte }
+        xorBytes(&out, with: other)
         recovered += 1
         return out.prefix(length)
     }
@@ -253,14 +285,40 @@ public final class MicrophoneUplink: MicrophoneSink {
             }
             // Parity packet
             var parity = Bytes(repeating: 0, count: max(a.count, payload.count))
-            for index in a.indices { parity[index] ^= a[index] }
-            for index in payload.indices { parity[index] ^= payload[index] }
+            parity.withUnsafeMutableBytes { dst in
+                a.withUnsafeBytes { src in
+                    if let d = dst.baseAddress, let s = src.baseAddress { memcpy(d, s, a.count) }
+                }
+            }
+            xorBytes(&parity, with: payload)
             out.append(SVLElement(.audioVariable, id: sequence, index: UInt16(min(a.count, payload.count)), value: parity))
             sequence &+= 1
             if sequence == 0xFFFF { sequence = 0 } // multiple of 3, so the pairs stay aligned
             first = nil
         }
         return out
+    }
+}
+
+/// XORs `source` into `target` in place using 64-bit word operations.
+private func xorBytes<Source: ContiguousBytes>(_ target: inout Bytes, with source: Source) {
+    target.withUnsafeMutableBytes { dstRaw in
+        source.withUnsafeBytes { srcRaw in
+            let count = min(dstRaw.count, srcRaw.count)
+            guard count > 0, let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+            let words = count / 8
+            for i in 0..<words {
+                let offset = i * 8
+                let a = dstBase.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                let b = srcBase.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                dstBase.storeBytes(of: a ^ b, toByteOffset: offset, as: UInt64.self)
+            }
+            let dstBytes = dstBase.assumingMemoryBound(to: UInt8.self)
+            let srcBytes = srcBase.assumingMemoryBound(to: UInt8.self)
+            for i in (words * 8)..<count {
+                dstBytes[i] ^= srcBytes[i]
+            }
+        }
     }
 }
 

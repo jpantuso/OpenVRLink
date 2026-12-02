@@ -46,8 +46,16 @@ public extension RandomAccessCollection where Element == UInt8, Index == Int {
     @inlinable
     func integer<T: FixedWidthInteger>(at offset: Int) -> T {
         guard offset >= 0 else { return 0 }
+        let size = MemoryLayout<T>.size
+        if offset + size <= count,
+           let fast: T = withContiguousStorageIfAvailable({ buf in
+               guard let base = buf.baseAddress else { return 0 }
+               return T(littleEndian: UnsafeRawPointer(base).loadUnaligned(fromByteOffset: offset, as: T.self))
+           }) {
+            return fast
+        }
         var value: T = 0
-        for index in 0..<MemoryLayout<T>.size where offset + index < count {
+        for index in 0..<size where offset + index < count {
             value |= T(truncatingIfNeeded: self[startIndex + offset + index]) << T(index * 8)
         }
         return value
@@ -59,9 +67,8 @@ public extension RandomAccessCollection where Element == UInt8, Index == Int {
 
 public extension Array where Element == UInt8 {
     mutating func append<T: FixedWidthInteger>(integer value: T) {
-        for index in 0..<MemoryLayout<T>.size {
-            append(UInt8(truncatingIfNeeded: value >> T(index * 8)))
-        }
+        var little = value.littleEndian
+        Swift.withUnsafeBytes(of: &little) { append(contentsOf: $0) }
     }
 
     mutating func append(float value: Float) { append(integer: value.bitPattern) }

@@ -201,28 +201,75 @@ extension Primitives {
     /// Stateful AES-CTR stream cipher (identical for encryption and decryption)
     /// using a 16-byte big-endian counter incremented across calls.
     final class CounterCipher {
-        private let key: Bytes
+        private let symmetricKey: SymmetricKey
         private var counter: Bytes
         /// Unused keystream bytes remaining from the current encrypted counter block.
-        private var pad = ByteSlice()
+        private var pad = Bytes(repeating: 0, count: Primitives.block)
+        private var padOffset = Primitives.block
 
         init?(key: Bytes, counter: Bytes) {
             guard key.count == 16 || key.count == 32, counter.count == Primitives.block else { return nil }
-            self.key = key
+            self.symmetricKey = SymmetricKey(data: key)
             self.counter = counter
+        }
+
+        private func refillPad() {
+            if let encrypted = try? AES._ECB.encrypt(counter, using: symmetricKey) {
+                encrypted.withUnsafeBytes { src in
+                    pad.withUnsafeMutableBytes { dst in
+                        if let d = dst.baseAddress, let s = src.baseAddress {
+                            memcpy(d, s, min(src.count, Primitives.block))
+                        }
+                    }
+                }
+            } else {
+                pad.withUnsafeMutableBytes { if let d = $0.baseAddress { memset(d, 0, Primitives.block) } }
+            }
+            padOffset = 0
+            counter.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                var place = Primitives.block - 1
+                while place >= 0 {
+                    base[place] &+= 1
+                    if base[place] != 0 { break }
+                    place -= 1
+                }
+            }
         }
 
         func apply<Run: ContiguousBytes>(_ bytes: Run) -> Bytes {
             var out = bytes.withUnsafeBytes { Bytes($0) }
-            for index in out.indices {
-                if pad.isEmpty {
-                    pad = (Primitives.aesBlock(counter, key: key, encrypting: true) ?? Bytes(repeating: 0, count: Primitives.block))[...]
-                    for place in counter.indices.reversed() {
-                        counter[place] &+= 1
-                        if counter[place] != 0 { break }
+            let total = out.count
+            out.withUnsafeMutableBytes { outRaw in
+                guard let dst = outRaw.baseAddress else { return }
+                let dstBytes = dst.assumingMemoryBound(to: UInt8.self)
+                var index = 0
+                while index < total {
+                    if padOffset == Primitives.block { refillPad() }
+                    if padOffset == 0 && total - index >= Primitives.block {
+                        pad.withUnsafeBytes { padRaw in
+                            guard let p = padRaw.baseAddress else { return }
+                            let a0 = dst.loadUnaligned(fromByteOffset: index, as: UInt64.self)
+                            let b0 = p.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
+                            dst.storeBytes(of: a0 ^ b0, toByteOffset: index, as: UInt64.self)
+                            let a1 = dst.loadUnaligned(fromByteOffset: index + 8, as: UInt64.self)
+                            let b1 = p.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
+                            dst.storeBytes(of: a1 ^ b1, toByteOffset: index + 8, as: UInt64.self)
+                        }
+                        index += Primitives.block
+                        padOffset = Primitives.block
+                    } else {
+                        let chunk = min(Primitives.block - padOffset, total - index)
+                        pad.withUnsafeBufferPointer { padBuf in
+                            guard let p = padBuf.baseAddress else { return }
+                            for i in 0..<chunk {
+                                dstBytes[index + i] ^= p[padOffset + i]
+                            }
+                        }
+                        index += chunk
+                        padOffset += chunk
                     }
                 }
-                out[index] ^= pad.removeFirst()
             }
             return out
         }
