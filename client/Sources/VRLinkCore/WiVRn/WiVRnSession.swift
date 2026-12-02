@@ -366,6 +366,7 @@ public final class WiVRnSession: StreamingSession {
         lock.lock()
         running = false
         lock.unlock()
+        control.shutDown()
     }
 
     private func run() throws {
@@ -421,7 +422,7 @@ public final class WiVRnSession: StreamingSession {
             }
             if Date() >= nextReport {
                 if let power = powerSent.news(headsetPowerProvider?()) {
-                    try? sendControl(WiVRnPacket.battery(power))
+                    try sendControl(WiVRnPacket.battery(power))
                 }
                 onLog?("left eye \(framesReceived[0]) frames/s, right eye \(framesReceived[1]); so far \(framesLost[0]) and \(framesLost[1]) lost"
                        + "; audio \(audio.underruns) underruns, \(audio.overflows) overflows"

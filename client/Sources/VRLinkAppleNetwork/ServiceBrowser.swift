@@ -69,8 +69,8 @@ public final class ServiceBrowser: ServiceFinder {
     private func failed() {
         guard browse != nil else { return }
         stop()
-        queue.asyncAfter(deadline: .now() + 1) { [self] in
-            if browse == nil { search() }
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            if let self, browse == nil { search() }
         }
     }
 
@@ -90,12 +90,19 @@ public final class ServiceBrowser: ServiceFinder {
         guard DNSServiceBrowse(&browse, 0, 0, type, nil, callback, context) == kDNSServiceErr_NoError, let browse
         else {
             browse = nil
-            queue.asyncAfter(deadline: .now() + 1) { [self] in
-                if self.browse == nil, onChange != nil { search() }
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                if let self, self.browse == nil, onChange != nil { search() }
             }
             return
         }
-        DNSServiceSetDispatchQueue(browse, queue)
+        guard DNSServiceSetDispatchQueue(browse, queue) == kDNSServiceErr_NoError else {
+            DNSServiceRefDeallocate(browse)
+            self.browse = nil
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                if let self, self.browse == nil, onChange != nil { search() }
+            }
+            return
+        }
     }
 
     private func changed(_ name: String, type: String, domain: String, interface: UInt32, added: Bool) {
@@ -106,11 +113,11 @@ public final class ServiceBrowser: ServiceFinder {
         }
         guard resolving[name] == nil else { return }
         let context = Unmanaged.passUnretained(self).toOpaque()
-        let callback: DNSServiceResolveReply = { _, _, _, error, fullName, host, port, _, _, context in
+        let callback: DNSServiceResolveReply = { ref, _, _, error, fullName, host, port, _, _, context in
             guard let context else { return }
             let browser = Unmanaged<ServiceBrowser>.fromOpaque(context).takeUnretainedValue()
             guard error == kDNSServiceErr_NoError, let fullName, let host else {
-                browser.failed()
+                if let ref { browser.dropResolve(ref) }
                 return
             }
             // The port comes in network byte order.
@@ -120,8 +127,18 @@ public final class ServiceBrowser: ServiceFinder {
         guard DNSServiceResolve(&resolve, 0, interface, name, type, domain, callback, context) == kDNSServiceErr_NoError,
               let resolve
         else { return }
-        DNSServiceSetDispatchQueue(resolve, queue)
+        guard DNSServiceSetDispatchQueue(resolve, queue) == kDNSServiceErr_NoError else {
+            DNSServiceRefDeallocate(resolve)
+            return
+        }
         resolving[name] = resolve
+    }
+
+    private func dropResolve(_ ref: DNSServiceRef) {
+        if let name = resolving.first(where: { $0.value == ref })?.key {
+            resolving.removeValue(forKey: name)
+        }
+        DNSServiceRefDeallocate(ref)
     }
 
     private func resolved(_ fullName: String, host: String, port: UInt16) {

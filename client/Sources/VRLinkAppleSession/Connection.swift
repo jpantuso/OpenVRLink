@@ -122,16 +122,16 @@ public final class Connection: ObservableObject {
         watch.resume()
         linkWatch = watch
         link.onStarted = { [weak self] session in
-            if let self {
-                retryLock.lock()
-                hasStreamed = true
-                retryLock.unlock()
+            guard let self else { return }
+            retryLock.lock()
+            hasStreamed = true
+            let sendMic = sendingMicrophone
+            retryLock.unlock()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.link.session === session else { return }
+                self.audio = AudioOutput(buffer: session.audio)
             }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if let audio = self.audio { audio.resume() } else { self.audio = AudioOutput(buffer: session.audio) }
-            }
-            if self?.sendingMicrophone == true { self?.sendMicrophone(to: session.microphoneSink) }
+            if sendMic { sendMicrophone(to: session.microphoneSink, for: session) }
         }
         link.onStopped = { [weak self] in
             DispatchQueue.main.async {
@@ -189,10 +189,10 @@ public final class Connection: ObservableObject {
         #if os(visionOS)
         inputs.refreshRateRequested = { hz in DisplayRate.shared.ask(for: hz) }
         #endif
-        sendingMicrophone = microphoneWanted
         let kind = hostKind, address = hostAddress.trimmingCharacters(in: .whitespaces)
         let begin = { [link] in link.start(kind, address: address, profile: profile, connector: connector, inputs: inputs) }
         retryLock.lock()
+        sendingMicrophone = microphoneWanted
         again = begin
         hasStreamed = false
         wiredWhileRunning = nil
@@ -256,10 +256,11 @@ public final class Connection: ObservableObject {
         askingForPin = false
     }
 
-    private func sendMicrophone(to sink: any MicrophoneSink) {
-        DispatchQueue.main.async {
+    private func sendMicrophone(to sink: any MicrophoneSink, for session: any StreamingSession) {
+        DispatchQueue.main.async { [weak self] in
             MicrophoneInput.requestPermission { allowed in
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.link.session === session else { return }
                     let input = MicrophoneInput()
                     if allowed, input.start(into: sink) {
                         self.microphone = input
@@ -271,6 +272,8 @@ public final class Connection: ObservableObject {
             }
         }
     }
+
+    deinit { linkWatch?.cancel() }
 
     /// Tears down the active stream. Pass `leaving: true` when the user
     /// explicitly stops streaming so the host quits SteamVR and any running

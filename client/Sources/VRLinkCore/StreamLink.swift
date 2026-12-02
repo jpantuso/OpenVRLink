@@ -153,15 +153,15 @@ public final class StreamLink<Decoder: StreamDecoder> {
     public func start(_ kind: HostKind, address: String, port: UInt16? = nil, profile: DeviceProfile,
                       connector: HostConnector, inputs: Inputs) {
         lock.lock()
-        let busy = starting || current != nil
-        starting = !busy
-        wanted = true
-        if !busy {
-            startedWith = profile
-            pictureArrived = false
+        guard !starting, current == nil else {
+            lock.unlock()
+            return
         }
+        starting = true
+        wanted = true
+        startedWith = profile
+        pictureArrived = false
         lock.unlock()
-        if busy { return }
         Thread.detachNewThread { [self] in
             defer {
                 lock.lock()
@@ -213,7 +213,6 @@ public final class StreamLink<Decoder: StreamDecoder> {
                     decoder.decode(EncodedFrame(frameID: frame.frameID, picture: frame.picture, data: frame.data,
                                                 layout: space.leaving(frame.layout)))
                 }
-                session.start()
                 lock.lock()
                 let stillWanted = wanted
                 if stillWanted { current = session }
@@ -222,6 +221,8 @@ public final class StreamLink<Decoder: StreamDecoder> {
                     session.stop(leaving: false)
                     return
                 }
+                session.start()
+                guard self.session === session else { return }
                 onStarted?(session)
                 // WiVRn hosts do not send video frames until an OpenXR app starts on the PC.
                 onStatus(kind == .steam ? "Streaming from \(hostName)" : "Connected to \(hostName); waiting for an application there")

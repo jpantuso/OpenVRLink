@@ -290,6 +290,10 @@ public final class XRClient<Graphics: XRGraphics, Decoder: StreamDecoder> where 
         guard link.session != nil, let target = model.state.target else { return }
         let wired = !platform.preferredInterfaces().isEmpty
         lock.lock()
+        guard measured != nil else {
+            lock.unlock()
+            return
+        }
         linkChanges = wired == wiredAtStart ? 0 : linkChanges + 1
         let moved = linkChanges >= 2
         if moved { linkChanges = 0 }
