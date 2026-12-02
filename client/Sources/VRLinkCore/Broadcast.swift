@@ -47,11 +47,14 @@ public enum BroadcastError: Error, CustomStringConvertible {
         case .pairingRefused(let why): return "pairing failed: \(why)"
         case .refused(let result):
             // Steam's own names for the results
-            let reasons = [2: "its screen is locked", 3: "it failed to start streaming (SteamVR may still be starting; try again)", 4: "it is busy", 7: "its streaming drivers are not installed",
-                           8: "streaming is turned off there", 10: "SteamVR is already in use there",
-                           14: "it could not start SteamVR (is SteamVR running on another computer of the same account?)",
-                           15: "SteamVR is not installed there"]
-            return "the host refused the session: " + (reasons[Int(result)] ?? "result \(result)")
+            let reasons: [UInt64: String] = [
+                2: "its screen is locked", 3: "it failed to start streaming (SteamVR may still be starting; try again)",
+                4: "it is busy", 7: "its streaming drivers are not installed",
+                8: "streaming is turned off there", 10: "SteamVR is already in use there",
+                14: "it could not start SteamVR (is SteamVR running on another computer of the same account?)",
+                15: "SteamVR is not installed there",
+            ]
+            return "the host refused the session: " + (reasons[result] ?? "result \(result)")
         case .badResponse(let why): return "could not read the host's response: \(why)"
         }
     }

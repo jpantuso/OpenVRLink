@@ -85,8 +85,13 @@ enum FEC {
     static func repair<Data: RandomAccessCollection, Parity: RandomAccessCollection>(
         data: [Data?], p: Parity?, q: Parity?
     ) -> [Int: Bytes]? where Data.Element == UInt8, Data.Index == Int, Parity.Element == UInt8, Parity.Index == Int {
+        guard data.count == dataPerStripe else { return nil }
+        for packet in data { if let packet, packet.count != packetSize { return nil } }
+        if let p, p.count != packetSize { return nil }
+        if let q, q.count != packetSize { return nil }
         let missing = data.indices.filter { data[$0] == nil }
         if missing.isEmpty { return [:] }
+        guard missing.count <= 2 else { return nil }
         // One unknown per missing sub-block; an equation is a bitmask over the
         // unknowns plus the XOR of everything in it that is known.
         var unknownIndex: [Term: Int] = [:]

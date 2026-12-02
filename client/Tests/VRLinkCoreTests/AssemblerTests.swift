@@ -99,4 +99,38 @@ final class AssemblerTests: XCTestCase {
         XCTAssertEqual(buffer.bytes.count, 0)
         free(taken?.baseAddress)
     }
+
+    func testMalformedPacketsAndDescriptorsDoNotCrash() {
+        let assembler = FrameAssembler(now: 0)
+        // Oversized descriptor is ignored.
+        assembler.accept(descriptor: descriptor(id: 0, size: FrameAssembler.maxFrameSize + 1024), group: 0, now: 0)
+        // Short packet allocates a small buffer; a conflicting larger descriptor must not overwrite its size.
+        assembler.accept(packet: SVLElement(.videoPacket, id: 1, index: 0, value: Bytes(repeating: 1, count: 100)), now: 1)
+        assembler.accept(descriptor: descriptor(id: 1, size: 8192), group: 0, now: 2)
+        assembler.accept(packet: SVLElement(.videoPacket, id: 1, index: 5, value: Bytes(repeating: 2, count: 1024)), now: 3)
+        // Truncated parity packet is ignored instead of trapping in FEC.
+        assembler.accept(packet: SVLElement(.videoPacket, id: 1, index: UInt16(FrameAssembler.firstParityID), value: Bytes(repeating: 3, count: 16)), now: 4)
+        XCTAssertTrue(assembler.takeFrames().isEmpty)
+
+        // ValueTransport rejects mismatched total length for an in-progress transfer.
+        let vt = ValueTransport()
+        var chunk0: Bytes = [0x81, 0x05, 0x00, 0x00]
+        chunk0.append(integer: UInt32(1000))
+        chunk0.append(contentsOf: Bytes(repeating: 0xAA, count: 128))
+        XCTAssertTrue(vt.receive(chunk0).isEmpty)
+        var badChunk7: Bytes = [0x81, 0x05, 0x07, 0x00]
+        badChunk7.append(integer: UInt32(2000))
+        badChunk7.append(contentsOf: Bytes(repeating: 0xBB, count: 128))
+        XCTAssertTrue(vt.receive(badChunk7).isEmpty)
+
+        // ProtoMessage rejects huge varint length without trapping.
+        let hugeProto: Bytes = [0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]
+        XCTAssertNil(ProtoMessage(hugeProto))
+
+        // WireReader.list stops immediately when a declared count overruns the buffer.
+        var reader = WireReader([0xFF, 0xFF, 0xFF, 0x7F])
+        let items: [UInt8] = reader.list { $0.integer(UInt8.self) }
+        XCTAssertTrue(reader.overran)
+        XCTAssertLessThanOrEqual(items.count, 1)
+    }
 }

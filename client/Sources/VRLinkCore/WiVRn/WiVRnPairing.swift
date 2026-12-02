@@ -87,9 +87,12 @@ struct WiVRnPinCheck {
         return [c, q.subtract(r, q.multiply(exponent, c))]
     }
 
+    private func isChallenge(_ value: Natural) -> Bool { value.bytes.count <= 32 }
+
     /// Verifies a Schnorr proof `(c, d)` that the sender knows the discrete log of `power`.
     private func provesKnowing(_ c: Natural, _ d: Natural, of power: Natural, proof: UInt8) -> Bool {
-        c == WiVRnPinCheck.hash(proof, g.multiply(g.power(WiVRnPinCheck.generator, d), g.power(power, c)))
+        guard isChallenge(c) else { return false }
+        return c == WiVRnPinCheck.hash(proof, g.multiply(g.power(WiVRnPinCheck.generator, d), g.power(power, c)))
     }
 
     /// Builds SMP message 1 containing `g^a2` and `g^a3` along with Schnorr proofs for both exponents.
@@ -104,6 +107,7 @@ struct WiVRnPinCheck {
         let hostsSecond = message[0], hostsP = message[6], hostsQ = message[7]
         hostsThird = message[3]
         guard isElement(hostsSecond), isElement(hostsThird), isElement(hostsP), isElement(hostsQ),
+              isChallenge(message[8]),
               isExponent(message[2]), isExponent(message[5]), isExponent(message[9]), isExponent(message[10])
         else { throw Failure.malformed }
         guard provesKnowing(message[1], message[2], of: hostsSecond, proof: 3),
@@ -143,7 +147,8 @@ struct WiVRnPinCheck {
 
     /// Validates SMP message 4 from the host and returns whether the two PINs match.
     func matches(_ message: [Natural]) throws -> Bool {
-        guard message.count == WiVRnPinCheck.counts.fourth, isElement(message[0]), isExponent(message[2]) else {
+        guard message.count == WiVRnPinCheck.counts.fourth,
+              isElement(message[0]), isChallenge(message[1]), isExponent(message[2]) else {
             throw Failure.malformed
         }
         let hostsRaised = message[0]

@@ -189,19 +189,30 @@ public final class FrameBuffer {
     private var memory: UnsafeMutablePointer<UInt8>?
     /// Valid frame length in bytes (the underlying allocation may have extra trailing capacity).
     public private(set) var count: Int
+    /// Total allocated capacity in bytes.
+    let capacity: Int
 
     /// Allocates at least `capacity` bytes for a frame of length `count`,
-    /// zero-filling any trailing bytes past `count`.
-    init(count: Int, capacity: Int) {
+    /// zero-filling any trailing bytes past `count`. Returns `nil` on invalid
+    /// sizes or allocation failure.
+    init?(count: Int, capacity: Int) {
+        guard count >= 0, capacity >= 0 else { return nil }
         let size = max(capacity, count, 1)
-        memory = UnsafeMutableRawPointer(malloc(size)!).assumingMemoryBound(to: UInt8.self)
+        guard let raw = malloc(size) else { return nil }
+        memory = raw.assumingMemoryBound(to: UInt8.self)
         self.count = count
+        self.capacity = size
         if size > count { (memory! + count).update(repeating: 0, count: size - count) }
     }
 
     /// Allocates a buffer initialized with a copy of `bytes` (used by tests and non-SVL transports).
-    public convenience init(copying bytes: Bytes) {
-        self.init(count: bytes.count, capacity: bytes.count)
+    public init(copying bytes: Bytes) {
+        let size = max(bytes.count, 1)
+        let raw = malloc(size)!
+        memory = raw.assumingMemoryBound(to: UInt8.self)
+        self.count = bytes.count
+        self.capacity = size
+        if size > bytes.count { (memory! + bytes.count).update(repeating: 0, count: size - bytes.count) }
         bytes.withUnsafeBufferPointer { source in
             if let base = source.baseAddress { memory!.update(from: base, count: source.count) }
         }
@@ -260,6 +271,9 @@ struct AssembledFrame {
 /// output until that keyframe arrives.
 final class FrameAssembler {
     static let packetSize = FEC.packetSize
+    /// Upper bound on an assembled encoded frame (16 MiB), preventing OOM or
+    /// `UInt16` packet-index traps on malformed descriptors.
+    static let maxFrameSize = 16 << 20
     private static let zeroPacket = Bytes(repeating: 0, count: FEC.packetSize)
     static let firstParityID = 0x800
     /// Sentinel packet ID used in retransmit requests to ask the host to resend the frame descriptor.
@@ -299,12 +313,13 @@ final class FrameAssembler {
 
         /// Stores a data packet
         mutating func store(_ index: Int, _ packet: ByteSlice) {
-            guard index < dataCount, !have.contains(index) else { return }
+            guard index >= 0, index < dataCount, !have.contains(index) else { return }
             if buffer == nil { buffer = FrameBuffer(count: size, capacity: dataCount * packetSize) }
+            guard let buffer, let dst = buffer.bytes.baseAddress, (index + 1) * packetSize <= buffer.capacity else { return }
             let room = min(packet.count, packetSize)
             packet.withUnsafeBufferPointer { source in
                 if let base = source.baseAddress {
-                    (buffer!.bytes.baseAddress! + index * packetSize).update(from: base, count: room)
+                    (dst + index * packetSize).update(from: base, count: room)
                 }
             }
             have.insert(index)
@@ -342,7 +357,11 @@ final class FrameAssembler {
     // MARK: Input
 
     func accept(descriptor: FrameDescriptor, group: Int, now: Int32) {
+        guard descriptor.frameSize > 0, descriptor.frameSize <= FrameAssembler.maxFrameSize else { return }
         guard touch(descriptor.frameID, now) else { return }
+        if let existing = frames[descriptor.frameID], existing.buffer != nil, existing.size != descriptor.frameSize {
+            return
+        }
         frames[descriptor.frameID]?.size = descriptor.frameSize
         frames[descriptor.frameID]?.metadata = descriptor.metadata
         progress(descriptor.frameID, group: group, now: now)
@@ -353,9 +372,14 @@ final class FrameAssembler {
         let index = Int(element.index)
         let group: Int
         if index < FrameAssembler.firstParityID {
+            let maxDataIndex = FrameAssembler.maxFrameSize / FrameAssembler.packetSize
+            guard index < maxDataIndex else { return }
             // A short packet is the frame's last, which gives the size early.
             if element.value.count != FrameAssembler.packetSize, frames[element.id]?.size == 0 {
-                frames[element.id]?.size = index * FrameAssembler.packetSize + element.value.count
+                let candidate = index * FrameAssembler.packetSize + element.value.count
+                if candidate > 0, candidate <= FrameAssembler.maxFrameSize {
+                    frames[element.id]?.size = candidate
+                }
             }
             if frames[element.id]?.size == 0 {
                 frames[element.id]?.early[index] = element.value
@@ -364,6 +388,7 @@ final class FrameAssembler {
             }
             group = index / FrameAssembler.dataPerGroup
         } else {
+            guard element.value.count == FrameAssembler.packetSize else { return }
             let parityIndex = index - FrameAssembler.firstParityID
             frames[element.id]?.parity[parityIndex] = element.value
             group = parityIndex / FrameAssembler.parityPerGroup
@@ -467,7 +492,11 @@ final class FrameAssembler {
                 let firstMissing = (0..<frame.dataCount).first { !frame.have.contains($0) } ?? frame.dataCount
                 limit = min(limit, firstMissing + budget)
             }
-            for index in 0..<limit where !frame.have.contains(index) { wanted.append(UInt16(index)) }
+            let maxWanted = SVL.maxElementValue / 2
+            for index in 0..<min(limit, Int(UInt16.max)) where !frame.have.contains(index) {
+                if wanted.count >= maxWanted { break }
+                wanted.append(UInt16(index))
+            }
         }
         if group == nil { wanted = Array(wanted.prefix(FrameAssembler.maxEntriesPerUnpromptedRequest)) }
         frames[id]?.lastActivity = now

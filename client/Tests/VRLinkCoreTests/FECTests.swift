@@ -48,4 +48,11 @@ final class FECTests: XCTestCase {
         received[0] = nil; received[3] = nil; received[5] = nil
         XCTAssertNil(FEC.repair(data: received, p: parity.p, q: parity.q))
     }
+
+    func testTruncatedParityIsRejected() {
+        let data = stripe()
+        var received: [Bytes?] = data
+        received[0] = nil
+        XCTAssertNil(FEC.repair(data: received, p: Bytes(repeating: 0, count: 16), q: nil))
+    }
 }

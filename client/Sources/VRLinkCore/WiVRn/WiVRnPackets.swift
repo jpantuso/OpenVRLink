@@ -545,7 +545,7 @@ struct WireReader {
     /// Reads a length-prefixed byte slice directly referencing the underlying packet buffer.
     mutating func span() -> ByteSlice {
         let count = size()
-        guard offset + count <= bytes.count else {
+        guard count >= 0, offset <= bytes.count, count <= bytes.count - offset else {
             overran = true
             return []
         }
@@ -558,7 +558,10 @@ struct WireReader {
     mutating func list<T>(_ element: (inout WireReader) -> T) -> [T] {
         let count = size()
         var out: [T] = []
-        for _ in 0..<count where !overran { out.append(element(&self)) }
+        for _ in 0..<count {
+            if overran { break }
+            out.append(element(&self))
+        }
         return out
     }
 

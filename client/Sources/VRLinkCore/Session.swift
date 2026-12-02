@@ -575,7 +575,7 @@ public final class StreamSession: StreamingSession {
                 }
             case DeviceProfile.ValueID.displayRateRequest:
                 let hz = data.float(at: 0)
-                guard hz > 1 else { break }
+                guard hz.isFinite, hz > 1, hz <= 1000 else { break }
                 // Always report the display's actual refresh rate back to the host.
                 // Forward the requested rate to the platform; if the display switches,
                 // the main loop will detect the new period and publish it.

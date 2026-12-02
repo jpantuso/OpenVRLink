@@ -208,7 +208,7 @@ public final class WiVRnSession: StreamingSession {
         guard case .handshake(let streamPort) = try session.awaitControl() else {
             throw WiVRnError.unexpected("no stream port")
         }
-        guard streamPort > 0, stream.connect(host: address, port: UInt16(streamPort)) else {
+        guard let port = UInt16(exactly: streamPort), port > 0, stream.connect(host: address, port: port) else {
             throw WiVRnError.unexpected("no UDP port to stream on (a host set to TCP only is not supported)")
         }
         // Send UDP handshake packets repeatedly until the host acknowledges our
@@ -387,8 +387,10 @@ public final class WiVRnSession: StreamingSession {
             let readable = Sockets.readable([stream.descriptor, control.descriptor],
                                             timeout: Double(due - WiVRnSession.now()) / 1e9)
             if readable[0] {
-                // Drain all queued UDP datagrams at once since video shards arrive in bursts.
-                while let datagram = stream.receive(timeout: 0) {
+                // Drain queued UDP datagrams in bursts, bounded so a flood cannot starve control or stop().
+                var drained = 0
+                while drained < 256, let datagram = stream.receive(timeout: 0) {
+                    drained += 1
                     guard let opened = streamCipher == nil ? datagram : streamCipher?.opened(datagram) else { continue }
                     if let packet = WiVRnToHeadset(opened) { try handle(packet) }
                 }
@@ -452,9 +454,12 @@ public final class WiVRnSession: StreamingSession {
     /// sampled as late as possible.
     private func trackingTimes(from frameStart: Int64) -> [(at: Int64, prediction: Int64)] {
         lock.lock()
-        let period = Int64(refreshPeriod * 1e9)
+        let rawPeriod = refreshPeriod
         lock.unlock()
-        let predictions = Set(pattern.filter { $0.device == WiVRn.Device.head }.map(\.prediction))
+        let period = rawPeriod.isFinite && rawPeriod > 1e-4 ? Int64(rawPeriod * 1e9) : 11_111_111
+        let predictions = Set(pattern.filter { $0.device == WiVRn.Device.head }
+            .map { min(max($0.prediction, 0), 1_000_000_000) })
+        if predictions.isEmpty { return [(frameStart + period, 0)] }
         return predictions.map { (frameStart + period - ($0 % period), $0) }.sorted { $0.0 < $1.0 }
     }
 
@@ -662,8 +667,8 @@ public final class WiVRnSession: StreamingSession {
         var pixels = (width: 0, height: 0)
         let layoutViews = views.indices.map { eye -> FrameLayout.View in
             let whole = views[eye].frustum, squeeze = foveation[eye]
-            let across = WiVRnFoveation.bands(squeeze.across, encodedSize: encoded.width)
-            let down = WiVRnFoveation.bands(squeeze.down, encodedSize: encoded.height)
+            let across = WiVRnFoveation.bands(Array(squeeze.across.prefix(32)), encodedSize: encoded.width)
+            let down = WiVRnFoveation.bands(Array(squeeze.down.prefix(32)), encodedSize: encoded.height)
             pixels = (max(pixels.width, squeeze.across.isEmpty ? encoded.width : WiVRnFoveation.sourceSize(squeeze.across)),
                       max(pixels.height, squeeze.down.isEmpty ? encoded.height : WiVRnFoveation.sourceSize(squeeze.down)))
             var tiles: [FrameLayout.Tile] = []
@@ -793,7 +798,7 @@ struct ShardAssembler {
         guard shard.frame >= oldest else { return (nil, []) }
         var abandoned: [WiVRnFeedback] = []
         // Abandon any in-flight frame that is at least two frames behind the incoming shard.
-        for number in partial.keys.sorted() where number + 2 <= shard.frame {
+        for number in partial.keys.sorted() where shard.frame >= 2 && number <= shard.frame - 2 {
             abandoned.append(partial.removeValue(forKey: number)!.feedback)
         }
         oldest = max(oldest, shard.frame > 0 ? shard.frame - 1 : 0)
@@ -816,11 +821,14 @@ struct ShardAssembler {
             abandoned.append(partial.removeValue(forKey: number)!.feedback)
         }
         partial[shard.frame] = nil
-        oldest = shard.frame + 1
+        oldest = shard.frame < UInt64.max ? shard.frame + 1 : UInt64.max
         frame.feedback.lastPacket = now
 
         let size = frame.shards.reduce(0) { $0 + ($1?.count ?? 0) }
-        let data = FrameBuffer(count: size, capacity: size)
+        guard size <= FrameAssembler.maxFrameSize, let data = FrameBuffer(count: size, capacity: size) else {
+            abandoned.append(frame.feedback)
+            return (nil, abandoned)
+        }
         var offset = 0
         for part in frame.shards {
             guard let part else { continue }

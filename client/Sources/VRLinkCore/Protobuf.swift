@@ -60,8 +60,7 @@ public struct ProtoMessage {
             return nil
         }
         while offset < bytes.count {
-            guard let tag = varint() else { return nil }
-            let field = Int(tag >> 3)
+            guard let tag = varint(), let field = Int(exactly: tag >> 3) else { return nil }
             switch tag & 7 {
             case 0:
                 guard let value = varint() else { return nil }
@@ -71,9 +70,10 @@ public struct ProtoMessage {
                 fields[field, default: []].append(.fixed64(bytes.integer(at: offset)))
                 offset += 8
             case 2:
-                guard let length = varint(), offset + Int(length) <= bytes.count else { return nil }
-                fields[field, default: []].append(.bytes(Bytes(bytes[offset..<offset + Int(length)])))
-                offset += Int(length)
+                guard let length = varint(), length <= UInt64(bytes.count - offset) else { return nil }
+                let count = Int(length)
+                fields[field, default: []].append(.bytes(Bytes(bytes[offset..<offset + count])))
+                offset += count
             case 5:
                 guard offset + 4 <= bytes.count else { return nil }
                 fields[field, default: []].append(.fixed32(bytes.integer(at: offset)))

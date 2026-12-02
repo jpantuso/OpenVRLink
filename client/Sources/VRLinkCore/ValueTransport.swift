@@ -10,6 +10,8 @@
 public final class ValueTransport {
     static let chunkSize = 128
     static let maxValue = 0x80_0000
+    static let maxInProgressBytes = 16 << 20
+    static let maxAcksOwed = 1024
 
     private struct Outgoing {
         var data: Bytes
@@ -37,6 +39,7 @@ public final class ValueTransport {
     /// Set a local value. An unchanged value is not sent again unless forced
     /// (vrlink calls a forced update an event).
     public func publish(_ id: UInt8, _ data: Bytes, force: Bool = false) {
+        guard data.count <= ValueTransport.maxValue else { return }
         if !force, staged[id] == nil, let current = local[id], current.data == data { return }
         staged[id] = data
     }
@@ -103,15 +106,20 @@ public final class ValueTransport {
             offset += 8 + size
             // Ack every data chunk, duplicates and unknown ids included, or
             // the host repeats it forever.
-            acksOwed.append((version, id, UInt16(chunk)))
+            if acksOwed.count < ValueTransport.maxAcksOwed {
+                acksOwed.append((version, id, UInt16(chunk)))
+            }
             var incoming: Incoming
             // Remove the entry before mutating so `incoming.data` stays uniquely
             // referenced and updates in place without copy-on-write.
             if let current = inProgress[id], current.version == version {
+                guard current.data.count == total else { continue }
                 incoming = current
                 inProgress[id] = nil
             } else {
                 if inProgress[id] == nil, remote[id]?.version == version { continue }   // duplicate of a finished value
+                let existingBytes = inProgress.reduce(0) { $0 + ($1.key == id ? 0 : $1.value.data.count) }
+                guard existingBytes + total <= ValueTransport.maxInProgressBytes else { continue }
                 incoming = Incoming(version: version, data: Bytes(repeating: 0, count: total),
                                     missing: Set(0..<ValueTransport.chunkCount(total)))
             }

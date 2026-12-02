@@ -31,6 +31,7 @@ public struct ByteReader {
     public mutating func double() -> Double { Double(bitPattern: integer(UInt64.self)) }
 
     public mutating func take(_ count: Int) -> Bytes {
+        guard count > 0, offset >= 0, offset <= bytes.count else { return [] }
         let end = min(offset + count, bytes.count)
         defer { offset = end }
         return Bytes(bytes[offset..<end])
@@ -44,6 +45,7 @@ public extension RandomAccessCollection where Element == UInt8, Index == Int {
     /// Out-of-bounds bytes read as zero so truncated messages zero-pad instead of trapping.
     @inlinable
     func integer<T: FixedWidthInteger>(at offset: Int) -> T {
+        guard offset >= 0 else { return 0 }
         var value: T = 0
         for index in 0..<MemoryLayout<T>.size where offset + index < count {
             value |= T(truncatingIfNeeded: self[startIndex + offset + index]) << T(index * 8)
