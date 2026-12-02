@@ -50,12 +50,8 @@ func drawQuads(into drawable: LayerRenderer.Drawable, commands: MTLCommandBuffer
     // Compute each eye's world-space pose and frustum from the device anchor and per-view transform.
     let eyes = Eye.allCases.map { eye -> (quads: [Quad], view: EyeView) in
         let originFromEye = originFromDevice * views[eye.rawValue].transform
-        let projection = drawable.computeProjection(viewIndex: eye.rawValue)
-        let xScale = projection.columns.0.x, yScale = projection.columns.1.y
-        let xShift = projection.columns.2.x, yShift = projection.columns.2.y
         let view = EyeView(eye: HeadTracking.pose(originFromEye),
-                           frustum: Frustum(left: (-1 + xShift) / xScale, right: (1 + xShift) / xScale,
-                                            down: (-1 + yShift) / yScale, up: (1 + yShift) / yScale))
+                           frustum: CompositorDisplay.frustum(drawable.computeProjection(viewIndex: eye.rawValue)))
         return (quads(eye, view), view)
     }
     renderer.draw(eyes: eyes, of: frame, near: drawable.depthRange.y, far: drawable.depthRange.x,

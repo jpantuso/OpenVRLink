@@ -75,6 +75,24 @@ public extension Array where Element == UInt8 {
     mutating func append(double value: Double) { append(integer: value.bitPattern) }
     mutating func append(zeros count: Int) { append(contentsOf: Bytes(repeating: 0, count: count)) }
 
+    /// Copies an RGBA8 pixel buffer into `destination` in a single pass, optionally swizzling R and B
+    /// to BGRA8 without reading back from uncached/write-combining GPU staging memory.
+    func copyRGBA8(into destination: UnsafeMutableRawPointer, swapRedBlue: Bool) {
+        withUnsafeBytes { src in
+            guard let srcBase = src.baseAddress, !src.isEmpty else { return }
+            if !swapRedBlue {
+                destination.copyMemory(from: srcBase, byteCount: src.count)
+                return
+            }
+            let pixelCount = src.count / 4
+            let dst32 = destination.assumingMemoryBound(to: UInt32.self)
+            for i in 0..<pixelCount {
+                let px = srcBase.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)
+                dst32[i] = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16)
+            }
+        }
+    }
+
     /// Appends a UTF-8 string into a fixed-size, null-padded field.
     mutating func append(text: String, fieldSize: Int) {
         var field = Bytes(text.utf8.prefix(fieldSize - 1))

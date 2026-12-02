@@ -73,17 +73,10 @@ final class BentPlane {
         self.mesh = mesh
         let across = across
         mesh.withUnsafeMutableIndices { bytes in
-            let indices = bytes.bindMemory(to: UInt32.self)
-            var next = 0
-            for row in 0..<cellsDown {
-                for column in 0..<cellsAcross {
-                    let a = UInt32(row * across + column), b = a + 1                  // top-left, top-right
-                    let c = a + UInt32(across), d = c + 1                            // bottom-left, bottom-right
-                    // Counter-clockwise winding facing the eye.
-                    for index in [a, c, b, b, c, d] {
-                        indices[next] = index
-                        next += 1
-                    }
+            let generated: [UInt32] = QuadMesh.gridIndices(columns: cellsAcross, rows: cellsDown, topRightFirst: false)
+            generated.withUnsafeBytes { src in
+                if let srcBase = src.baseAddress, let dstBase = bytes.baseAddress {
+                    dstBase.copyMemory(from: srcBase, byteCount: src.count)
                 }
             }
         }

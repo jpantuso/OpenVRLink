@@ -72,17 +72,10 @@ struct FoveatedFlatten {
             }
         }
         mesh.withUnsafeMutableIndices { bytes in
-            let indices = bytes.bindMemory(to: UInt32.self)
-            var next = 0
-            for row in 0..<down - 1 {
-                for column in 0..<across - 1 {
-                    let a = UInt32(row * across + column), b = a + 1                  // this row: left, right
-                    let c = a + UInt32(across), d = c + 1                            // the next row (further +z)
-                    // Wind triangles counter-clockwise as viewed from +y (the visible face).
-                    for index in [a, c, b, b, c, d] {
-                        indices[next] = index
-                        next += 1
-                    }
+            let generated: [UInt32] = QuadMesh.gridIndices(columns: across - 1, rows: down - 1, topRightFirst: false)
+            generated.withUnsafeBytes { src in
+                if let srcBase = src.baseAddress, let dstBase = bytes.baseAddress {
+                    dstBase.copyMemory(from: srcBase, byteCount: src.count)
                 }
             }
         }

@@ -197,6 +197,28 @@ public struct FrameLayout {
         public var rgb: [Float] {
             [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 1, 1], [1, 0, 1], [1, 1, 0]][color - 1]
         }
+
+        /// Key threshold to pass to the shader, using `vrlink`'s default (`0.04`) when the host sends `0`.
+        public var effectiveNoiseFloor: Float { noiseFloor > 0 ? noiseFloor : 0.04 }
+    }
+
+    /// Tracks smooth passthrough dimming behind host chroma-keyed frames (`0...dimmedBy`),
+    /// ramping in over 50 ms and fading out over 100 ms to match `vrlink`.
+    public struct HostKeyDimmer {
+        public static let dimmedBy: Float = 0.75
+        public private(set) var current: Float = 0
+        private var lastMoved: UInt64 = 0
+
+        public init() {}
+
+        public mutating func step(dimming: Bool, now: UInt64 = Uptime.nanoseconds) -> Float {
+            let seconds = lastMoved == 0 ? 0 : min(0.25, Float(now &- lastMoved) / 1e9)
+            lastMoved = now
+            let wanted: Float = dimming ? HostKeyDimmer.dimmedBy : 0
+            let delta = HostKeyDimmer.dimmedBy * seconds / (wanted > current ? 0.05 : 0.1)
+            current = wanted > current ? min(wanted, current + delta) : max(wanted, current - delta)
+            return current
+        }
     }
 
     public init(views: [View], pictures: Int = 1, eyePixels: (width: Int, height: Int)) {

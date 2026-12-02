@@ -135,12 +135,8 @@ public final class MetalXRGraphics: XRGraphics {
               let commands = queue.makeCommandBuffer(), let copy = commands.makeBlitCommandEncoder()
         else { return }
         let texture = panelTextures[image]
-        pixels.withUnsafeBytes { staging.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-        if texture.pixelFormat == .bgra8Unorm || texture.pixelFormat == .bgra8Unorm_srgb {
-            // The picture is RGBA; swap red and blue in place for a BGRA swapchain.
-            let bytes = staging.contents().assumingMemoryBound(to: UInt8.self)
-            for at in stride(from: 0, to: pixels.count, by: 4) { (bytes[at], bytes[at + 2]) = (bytes[at + 2], bytes[at]) }
-        }
+        let swapRB = texture.pixelFormat == .bgra8Unorm || texture.pixelFormat == .bgra8Unorm_srgb
+        pixels.copyRGBA8(into: staging.contents(), swapRedBlue: swapRB)
         // Blit through a shared staging buffer because swapchain textures usually use private GPU storage.
         copy.copy(from: staging, sourceOffset: 0, sourceBytesPerRow: texture.width * 4, sourceBytesPerImage: texture.width * texture.height * 4,
                   sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1), to: texture, destinationSlice: 0,

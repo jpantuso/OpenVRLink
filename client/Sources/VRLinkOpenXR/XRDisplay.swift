@@ -1117,13 +1117,7 @@ public final class XRDisplay<Graphics: XRGraphics> {
         guard let picked else { return (nil, nil) }
         if picked.isNew {
             // Sample depth densely around the hands or controllers and straight ahead.
-            let hands = input.hands().compactMap { hand -> Vec3? in
-                switch hand {
-                case .controller(let state)?: return state.grip.pose.position
-                case .hand(let tracked)?: return tracked.joints.first?.position
-                case nil: return nil
-                }
-            }
+            let hands = input.hands().compactMap { $0?.position }
             depth.offer(picked.frame, interests: DepthSampling.interests(layout: picked.frame.layout, hands: hands))
         }
         let now = Uptime.nanoseconds

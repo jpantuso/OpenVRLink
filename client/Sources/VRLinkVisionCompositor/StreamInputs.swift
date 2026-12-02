@@ -85,13 +85,7 @@ public final class StreamInputs {
             if chosen.gazePinchRays { hand.systemPinch = pinches.pinch(side) }
             return .hand(hand)
         }
-        let positions = hands.compactMap { hand -> Vec3? in
-            switch hand {
-            case .controller(let controller): return controller.grip.pose.position
-            case .hand(let tracked): return tracked.joints.first?.position
-            case nil: return nil
-            }
-        }
+        let positions = hands.compactMap { $0?.position }
         handsLock.lock()
         lastHandPositions = positions
         handsLock.unlock()

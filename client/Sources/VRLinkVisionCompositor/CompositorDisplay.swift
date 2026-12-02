@@ -145,7 +145,7 @@ public final class CompositorDisplay {
     }
 
     /// Extracts frustum half-angle tangents from a compositor projection matrix.
-    private static func frustum(_ projection: simd_float4x4) -> Frustum {
+    static func frustum(_ projection: simd_float4x4) -> Frustum {
         let xScale = projection.columns.0.x, yScale = projection.columns.1.y
         let xShift = projection.columns.2.x, yShift = projection.columns.2.y
         return Frustum(left: (-1 + xShift) / xScale, right: (1 + xShift) / xScale,

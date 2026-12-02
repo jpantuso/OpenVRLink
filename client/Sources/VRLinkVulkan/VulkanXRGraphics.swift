@@ -26,10 +26,8 @@ public final class VulkanXRGraphics: XRGraphics {
     public private(set) var supportsChromaKey = false
     /// Host chroma keying uses standard premultiplied alpha blending rather than dual-source blending.
     public var supportsHostChromaKey: Bool { true }
-    /// Current passthrough dimming opacity behind host-keyed frames (`0...dimmedBy`), ramping in over 50 ms
-    /// and out over 100 ms to match `vrlink`. Accessed on the render thread.
-    private var dimNow: Float = 0, dimMoved: UInt64 = 0
-    private static let dimmedBy: Float = 0.75
+    /// Current passthrough dimming opacity behind host-keyed frames, accessed on the render thread.
+    private var dimmer = FrameLayout.HostKeyDimmer()
 
     private let log: (String) -> Void
     private var instance: VkInstance?
@@ -1387,11 +1385,7 @@ public final class VulkanXRGraphics: XRGraphics {
         guard panelImages.indices.contains(image), pixels.count == Int(panelSize.width * panelSize.height) * 4 else { return }
         try reserve(&panelBuffer, bytes: pixels.count, usage: VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
         guard let mapped = panelBuffer.mapped else { return }
-        pixels.withUnsafeBytes { mapped.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-        if panelSwapsRedAndBlue {
-            let bytes = mapped.assumingMemoryBound(to: UInt8.self)
-            for at in stride(from: 0, to: pixels.count, by: 4) { (bytes[at], bytes[at + 2]) = (bytes[at + 2], bytes[at]) }
-        }
+        pixels.copyRGBA8(into: mapped, swapRedBlue: panelSwapsRedAndBlue)
         try Vulkan.check(vkResetCommandBuffer(panelCommands, 0), "vkResetCommandBuffer")
         var begin = VkCommandBufferBeginInfo()
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
@@ -1481,11 +1475,7 @@ public final class VulkanXRGraphics: XRGraphics {
             slots[slot].indices = indexBuffer
         }
         // Ramp passthrough dimming toward the target opacity for this frame.
-        let now = Uptime.nanoseconds, seconds = dimMoved == 0 ? 0 : min(0.25, Float(now &- dimMoved) / 1e9)
-        dimMoved = now
-        let wanted: Float = frame?.layout.hostKey?.dim == true ? VulkanXRGraphics.dimmedBy : 0
-        let step = VulkanXRGraphics.dimmedBy * seconds / (wanted > dimNow ? 0.05 : 0.1)
-        dimNow = wanted > dimNow ? min(wanted, dimNow + step) : max(wanted, dimNow - step)
+        let dimNow = dimmer.step(dimming: frame?.layout.hostKey?.dim == true)
         noteStreamStart(frame)
         frameCount += 1
 
@@ -1689,8 +1679,7 @@ private struct QuadStyle {
         var cover: [Float] = [0, 0, 0, 0]
         if let hostKey, fill[3] == 0 {
             fill = [Float(hostKey.width), Float(hostKey.height), covered?.feather ?? 0, 0]
-            // Use `vrlink`'s default threshold (0.04) when the host specifies 0.
-            keyed = hostKey.key.rgb + [2, hostKey.key.noiseFloor > 0 ? hostKey.key.noiseFloor : 0.04, dim]
+            keyed = hostKey.key.rgb + [2, hostKey.key.effectiveNoiseFloor, dim]
             if let covered { cover = [covered.left, covered.top, covered.right, covered.bottom] }
         }
         values = [feather, hasAlpha, gamma, linearTarget] + fill + keyed

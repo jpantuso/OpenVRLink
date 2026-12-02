@@ -83,6 +83,14 @@ public enum SystemPinch {
 public enum HandInput {
     case controller(ControllerState)
     case hand(TrackedHand)
+
+    /// World-space reference position of this hand (controller grip or palm/first joint).
+    public var position: Vec3? {
+        switch self {
+        case .controller(let state): return state.grip.pose.position
+        case .hand(let tracked): return tracked.joints.first?.position
+        }
+    }
 }
 
 /// Discrete hand gestures mapped to OpenXR button inputs on the host.

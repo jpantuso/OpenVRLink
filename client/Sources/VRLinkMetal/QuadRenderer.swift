@@ -31,8 +31,7 @@ public final class QuadRenderer {
     private let library: MTLLibrary
     private let colorFormat: MTLPixelFormat, depthFormat: MTLPixelFormat
     /// Current passthrough dimming opacity behind host-keyed frames, updated on the render thread.
-    private var dimNow: Float = 0, dimMoved: UInt64 = 0
-    private static let dimmedBy: Float = 0.75
+    private var dimmer = FrameLayout.HostKeyDimmer()
     private let eyeCount: Int
     private let sampler: MTLSamplerState
     private var textureCache: CVMetalTextureCache!
@@ -221,14 +220,7 @@ public final class QuadRenderer {
     private func triangles(columns: Int, rows: Int) -> MTLBuffer? {
         let key = columns << 16 | rows
         if let made = triangleBuffers[key] { return made }
-        var indices: [UInt16] = []
-        indices.reserveCapacity(columns * rows * 6)
-        for row in 0..<rows {
-            for column in 0..<columns {
-                let topLeft = UInt16(row * (columns + 1) + column), bottomLeft = topLeft + UInt16(columns + 1)
-                indices += [topLeft, topLeft + 1, bottomLeft, topLeft + 1, bottomLeft + 1, bottomLeft]
-            }
-        }
+        let indices: [UInt16] = QuadMesh.gridIndices(columns: columns, rows: rows, topRightFirst: true)
         let made = device.makeBuffer(bytes: indices, length: indices.count * MemoryLayout<UInt16>.size, options: .storageModeShared)
         triangleBuffers[key] = made
         return made
@@ -263,15 +255,9 @@ public final class QuadRenderer {
         // Match the chroma-key color space to the sampled texture values:
         // linear light when linearOutput is enabled, or encoded sRGB values otherwise.
         let keyColor = (linearOutput ? chromaKey?.linearColor : chromaKey?.color) ?? [0, 0, 0]
-        // Host chroma keying overrides the client's chroma key for this frame. Dimming ramps up to `dimmedBy`
-        // over 50 ms and fades out over 100 ms, matching `vrlink`.
-        let now = Uptime.nanoseconds, seconds = dimMoved == 0 ? 0 : min(0.25, Float(now &- dimMoved) / 1e9)
-        dimMoved = now
-        let wanted: Float = hostKey?.dim == true ? QuadRenderer.dimmedBy : 0
-        let step = QuadRenderer.dimmedBy * seconds / (wanted > dimNow ? 0.05 : 0.1)
-        dimNow = wanted > dimNow ? min(wanted, dimNow + step) : max(wanted, dimNow - step)
-        // Use `vrlink`'s default threshold (0.04) when the host specifies 0.
-        let keying: [Float] = hostKey.map { $0.rgb + [2, $0.noiseFloor > 0 ? $0.noiseFloor : 0.04, dimNow, 0, 0] }
+        // Host chroma keying overrides the client's chroma key for this frame.
+        let dimNow = dimmer.step(dimming: hostKey?.dim == true)
+        let keying: [Float] = hostKey.map { $0.rgb + [2, $0.effectiveNoiseFloor, dimNow, 0, 0] }
             ?? keyColor + [0, chromaKey?.near ?? 0, chromaKey?.far ?? 1, 0, 0]
         // Each eye can have a different quad layout or count (for example, when
         // eye-tracked foveation splits each eye's tiles differently). Each draw

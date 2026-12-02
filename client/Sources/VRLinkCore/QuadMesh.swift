@@ -30,6 +30,38 @@ public struct QuadMesh {
         public var covered: (left: Float, top: Float, right: Float, bottom: Float, feather: Float)?
     }
 
+    /// Generates two-triangle cell indices for a `(columns + 1) x (rows + 1)` row-major vertex grid.
+    /// Set `topRightFirst` to `true` for `(topLeft, topRight, bottomLeft, topRight, bottomRight, bottomLeft)` winding,
+    /// or `false` for `(topLeft, bottomLeft, topRight, topRight, bottomLeft, bottomRight)`.
+    public static func gridIndices<Index: FixedWidthInteger & UnsignedInteger>(
+        columns: Int, rows: Int, topRightFirst: Bool = false
+    ) -> [Index] {
+        let count = columns * rows * 6
+        return [Index](unsafeUninitializedCapacity: count) { buf, outCount in
+            guard let dst = buf.baseAddress else { return }
+            var write = 0
+            let stride = Index(columns + 1)
+            for row in 0..<rows {
+                let rowStart = Index(row) * stride
+                for column in 0..<columns {
+                    let topLeft = rowStart + Index(column)
+                    let topRight = topLeft + 1
+                    let bottomLeft = topLeft + stride
+                    let bottomRight = bottomLeft + 1
+                    if topRightFirst {
+                        dst[write] = topLeft; dst[write + 1] = topRight; dst[write + 2] = bottomLeft
+                        dst[write + 3] = topRight; dst[write + 4] = bottomRight; dst[write + 5] = bottomLeft
+                    } else {
+                        dst[write] = topLeft; dst[write + 1] = bottomLeft; dst[write + 2] = topRight
+                        dst[write + 3] = topRight; dst[write + 4] = bottomLeft; dst[write + 5] = bottomRight
+                    }
+                    write += 6
+                }
+            }
+            outCount = write
+        }
+    }
+
     public private(set) var vertices: [Float] = []
     public private(set) var indices: [UInt16] = []
     public private(set) var draws: [Draw] = []
@@ -107,28 +139,9 @@ public struct QuadMesh {
             }
             vertices.append(contentsOf: quadVertices)
             let firstIndex = indices.count
-            let indexCount = columns * rows * 6
-            let quadIndices = [UInt16](unsafeUninitializedCapacity: indexCount) { buf, outCount in
-                guard let dst = buf.baseAddress else { return }
-                var write = 0
-                let stride = UInt16(columns + 1)
-                for row in 0..<rows {
-                    let rowStart = UInt16(row) * stride
-                    for column in 0..<columns {
-                        let topLeft = rowStart + UInt16(column), bottomLeft = topLeft + stride
-                        dst[write] = topLeft
-                        dst[write + 1] = bottomLeft
-                        dst[write + 2] = topLeft + 1
-                        dst[write + 3] = topLeft + 1
-                        dst[write + 4] = bottomLeft
-                        dst[write + 5] = bottomLeft + 1
-                        write += 6
-                    }
-                }
-                outCount = write
-            }
+            let quadIndices: [UInt16] = QuadMesh.gridIndices(columns: columns, rows: rows, topRightFirst: false)
             indices.append(contentsOf: quadIndices)
-            draws.append(Draw(firstIndex: firstIndex, indexCount: indexCount, firstVertex: firstVertex,
+            draws.append(Draw(firstIndex: firstIndex, indexCount: quadIndices.count, firstVertex: firstVertex,
                               feather: quad.feather, fill: quad.fill, picture: quad.picture, alphaPicture: quad.alpha?.picture,
                               covered: quad.covered))
         }
