@@ -76,13 +76,18 @@ public final class MulticastDNS: ServiceFinder {
         var asked: Set<String> = []
         func now() -> Double { Double(Uptime.nanoseconds) / 1e9 }
         let deadline = now() + wait
+        let maxRecords = 512, maxAsked = 64
         while true {
             let left = deadline - now()
             guard left > 0 else { break }
             guard let reply = socket.receive(timeout: left) else { break }
-            records += parse(reply)
+            let fresh = parse(reply)
+            guard !fresh.isEmpty else { continue }
+            let room = max(0, maxRecords - records.count)
+            if room > 0 { records += fresh.prefix(room) }
             // Responders usually add the SRV and address records to a PTR answer; ask for any they left out.
-            for instance in instances(of: name, in: records) {
+            for instance in instances(of: name, in: fresh) {
+                guard asked.count < maxAsked else { break }
                 if let service = records.first(where: { $0.name == instance && $0.target != nil && $0.kind == .service }) {
                     if let host = service.target, !records.contains(where: { $0.name == host && $0.address != nil }),
                        asked.insert(host).inserted {
@@ -92,6 +97,7 @@ public final class MulticastDNS: ServiceFinder {
                     socket.send(query(instance, kind: .service), host: group, port: port)
                 }
             }
+            if records.count >= maxRecords { break }
         }
         return services(of: name, in: records)
     }

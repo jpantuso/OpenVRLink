@@ -143,7 +143,7 @@ public final class DataLink {
         let already = stopped
         stopped = true
         lock.unlock()
-        if !already { close(listener) }
+        if !already { _ = shutdown(listener, Int32(SHUT_RDWR)) }
     }
 
     private var isStopped: Bool {
@@ -153,6 +153,7 @@ public final class DataLink {
     }
 
     private func serve() {
+        defer { close(listener) }
         log("data link: listening on port \(port) (\(offers.map(\.title).joined(separator: ", ")) controller models)")
         while !isStopped {
             var waiting = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
@@ -175,6 +176,7 @@ public final class DataLink {
         var out = Bytes(repeating: 0, count: count), have = 0
         while have < count {
             let got = out.withUnsafeMutableBytes { recv(peer, $0.baseAddress! + have, count - have, 0) }
+            if got < 0, errno == EINTR { continue }
             guard got > 0 else { return nil }
             have += got
         }
@@ -190,6 +192,7 @@ public final class DataLink {
         #endif
         while sent < bytes.count {
             let wrote = bytes.withUnsafeBytes { send(peer, $0.baseAddress! + sent, bytes.count - sent, flags) }
+            if wrote < 0, errno == EINTR { continue }
             guard wrote > 0 else { return false }
             sent += wrote
         }

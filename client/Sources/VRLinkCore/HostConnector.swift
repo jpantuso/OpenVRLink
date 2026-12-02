@@ -86,7 +86,7 @@ public struct HostConnector {
         let args: SessionArgs
         do {
             show("Asking \(host.hostname) for a session")
-            args = try Broadcast.requestSession(socket, host: host, identity: identity, deviceVersion: deviceVersion)
+            args = try Broadcast.requestSession(socket, host: host, identity: identity, deviceVersion: deviceVersion, cancelled: cancelled)
         } catch BroadcastError.notPaired {
             let paired = try Broadcast.pair(socket, host: host, identity: identity, deviceName: deviceName, deviceModel: deviceModel,
                                             cancelled: cancelled, showBusy: {
@@ -96,7 +96,7 @@ public struct HostConnector {
             })
             if !paired { return nil }
             show("Paired; asking \(host.hostname) for a session")
-            args = try Broadcast.requestSession(socket, host: host, identity: identity, deviceVersion: deviceVersion)
+            args = try Broadcast.requestSession(socket, host: host, identity: identity, deviceVersion: deviceVersion, cancelled: cancelled)
         }
         if cancelled() { return nil }
         // Report our native HMD model if this host advertised headset settings in the previous session.

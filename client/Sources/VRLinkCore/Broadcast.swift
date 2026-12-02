@@ -201,17 +201,18 @@ public enum Broadcast {
         }
         showPIN(pin)
         var busy = false
-        let deadline = Date().addingTimeInterval(300)
-        while Date() < deadline {
+        func now() -> Double { Double(Uptime.nanoseconds) / 1e9 }
+        let deadline = now() + 300
+        while now() < deadline {
             socket.send(datagram(deviceID: identity.deviceID, type: authorizationRequest, body: request.bytes),
                         host: host.address, port: port)
-            let resendAt = Date().addingTimeInterval(3)      // vrlink repeats every 3 s
-            while Date() < resendAt {
+            let resendAt = now() + 3      // vrlink repeats every 3 s
+            while now() < resendAt {
                 if cancelled() {
                     cancel()
                     return false
                 }
-                guard let reply = socket.receive(timeout: min(0.25, max(0, resendAt.timeIntervalSinceNow))),
+                guard let reply = socket.receive(timeout: min(0.25, max(0, resendAt - now()))),
                       let message = parse(reply), message.clientID == host.clientID,
                       message.type == authorizationResponse
                 else { continue }
@@ -261,7 +262,7 @@ public enum Broadcast {
     ///
     /// `deviceVersion` is a client version string reported to the host.
     public static func requestSession(_ socket: UDPSocket, host: SteamHost, identity: Identity,
-                                      deviceVersion: String) throws -> SessionArgs {
+                                      deviceVersion: String, cancelled: () -> Bool = { false }) throws -> SessionArgs {
         let secret = identity.secret(forHost: host.clientID)
         let requestID = UInt64(UInt32.random(in: 1...UInt32.max))
         var deviceIDBytes = Bytes()
@@ -272,8 +273,10 @@ public enum Broadcast {
                         host: host.address, port: port)
         }
 
-        let deadline = Date().addingTimeInterval(60)
-        while Date() < deadline {
+        func now() -> Double { Double(Uptime.nanoseconds) / 1e9 }
+        let deadline = now() + 60
+        while now() < deadline {
+            if cancelled() { throw BroadcastError.noReply }
             // TODO maybe have some consts for all of this
             var request = ProtoWriter()
             request.varint(1, requestID)
@@ -296,9 +299,10 @@ public enum Broadcast {
             request.varint(20, 4)                        // stream_interface: SteamVR. This is what makes it VR Link.
             send(streamingRequest, request.bytes)
 
-            let resendAt = Date().addingTimeInterval(1)
-            while Date() < resendAt {
-                guard let reply = socket.receive(timeout: resendAt.timeIntervalSinceNow),
+            let resendAt = now() + 1
+            while now() < resendAt {
+                if cancelled() { throw BroadcastError.noReply }
+                guard let reply = socket.receive(timeout: min(0.25, max(0, resendAt - now()))),
                       let message = parse(reply), message.clientID == host.clientID
                 else { continue }
                 let body = message.body

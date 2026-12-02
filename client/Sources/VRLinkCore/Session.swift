@@ -81,7 +81,7 @@ public final class StreamSession: StreamingSession {
     /// headset can upload.
     private var dataLink: DataLink?
     private var dataLinkTried = false
-    private var streamingSince: Date?
+    private var streamingSince: Double?
     static let extensionsWait: TimeInterval = 15
     private var gammaReported: Float = 1
     private var atlasReported: [Int] = []
@@ -247,7 +247,7 @@ public final class StreamSession: StreamingSession {
     /// Maximum combined payload size (in bytes) when merging pose and hand elements into a single UDP packet.
     static let largestMergedDatagram = 1300, elementOverhead = 16
     private var localEndpoint: (address: Bytes, port: UInt16, prefixLength: UInt8)?
-    private var lastPoseSent: Date?
+    private var lastPoseSent: Double?
     /// The host treats a tracked hand as a controller from this protocol version on.
     static let firstVersionWithHands: UInt32 = 7
 
@@ -671,7 +671,7 @@ public final class StreamSession: StreamingSession {
         if !requests.isEmpty { send(requests) }
         for frame in assembler.takeFrames() {
             let time = now()
-            lastFrame = (frame.frameID, time, UInt64(Date().timeIntervalSince1970 * 1_000_000))
+            lastFrame = (frame.frameID, time, UInt64(max(0, Date().timeIntervalSince1970) * 1_000_000))
             handedToDecoder[Int(frame.frameID) % StreamSession.framesRemembered] = time
             framesReceived += 1
             lastHeard = Uptime.nanoseconds
@@ -783,9 +783,10 @@ public final class StreamSession: StreamingSession {
     // MARK: Loop
 
     private func run() {
-        var nextTick = Date()
-        var nextReport = Date().addingTimeInterval(1)
-        var nextAddressList = Date()
+        func monoSeconds() -> Double { Double(Uptime.nanoseconds) / 1e9 }
+        var nextTick = monoSeconds()
+        var nextReport = nextTick + 1
+        var nextAddressList = nextTick
         var subIndex = 0
         while true {
             lock.lock()
@@ -793,7 +794,7 @@ public final class StreamSession: StreamingSession {
             lock.unlock()
             if !keepGoing { break }
 
-            let wait = max(0, nextTick.timeIntervalSinceNow)
+            let wait = max(0, nextTick - monoSeconds())
             let began = Uptime.nanoseconds
             let datagram = socket.receive(timeout: wait)
             // SteamVR does not send a disconnect notice when it exits or restarts, and the Steam client keeps
@@ -824,11 +825,11 @@ public final class StreamSession: StreamingSession {
             // once the host has started streaming.
             let captured = microphone.takePackets()
             if hostVersion != 0 { for packet in captured { send([packet]) } }
-            let time = Date()
+            let time = monoSeconds()
             // Treat the host as unpatched if it streams for extensionsWait seconds without sending extension records.
             if hostVersion != 0, featuresTold == nil {
                 if let since = streamingSince {
-                    if time.timeIntervalSince(since) > StreamSession.extensionsWait {
+                    if time - since > StreamSession.extensionsWait {
                         featuresTold = .some(nil)
                         onHostFeatures?(nil)
                     }
@@ -868,7 +869,7 @@ public final class StreamSession: StreamingSession {
                         publishFrameTime(hz)
                     }
                     // Target the first upcoming display refresh.
-                    let step = Int32(framePeriod * 1_000_000)
+                    let step = max(1, Int32(framePeriod * 1_000_000))
                     var target = refresh ?? now() &+ step
                     while target &- now() <= 0 { target &+= step }
                     frameDisplayTime = target
@@ -915,7 +916,7 @@ public final class StreamSession: StreamingSession {
                     }
                 }
                 let messages = poseMessages(subIndex: subIndex, head: head, hands: hands)
-                if let last = lastPoseSent { longestPoseGap = max(longestPoseGap, time.timeIntervalSince(last)) }
+                if let last = lastPoseSent { longestPoseGap = max(longestPoseGap, time - last) }
                 lastPoseSent = time
                 let eyes = timed("reading eyes and face") { EyesAndFace.message(gaze: gazeProvider?(), face: faceProvider?()) }
                 timed("sending") {
@@ -935,12 +936,11 @@ public final class StreamSession: StreamingSession {
                     }
                 }
                 subIndex = (subIndex + 1) % StreamSession.posesPerFrame
-                nextTick = max(nextTick.addingTimeInterval(framePeriod / Double(StreamSession.posesPerFrame)),
-                               time.addingTimeInterval(-0.05))
+                nextTick = max(nextTick + framePeriod / Double(StreamSession.posesPerFrame), time - 0.05)
             }
             if time >= nextAddressList {
                 timed("sending the address list") { if hostVersion != 0, let list = addressList() { send([list]) } }
-                nextAddressList = time.addingTimeInterval(StreamSession.addressListInterval)
+                nextAddressList = time + StreamSession.addressListInterval
             }
             if time >= nextReport {
                 timed("reading the battery") { publishPower(headsetPowerProvider?(), as: DeviceProfile.ValueID.powerHMD) }
@@ -988,7 +988,7 @@ public final class StreamSession: StreamingSession {
                 if hapticPulses > 0 { onLog?("\(hapticPulses) haptic pulses played in the last second") }
                 hapticPulses = 0
                 framesReceived = 0
-                nextReport = nextReport.addingTimeInterval(1)
+                nextReport = nextReport + 1
             }
         }
         dataLink?.stop()

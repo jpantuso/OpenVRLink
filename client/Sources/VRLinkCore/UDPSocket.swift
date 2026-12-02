@@ -64,17 +64,17 @@ public final class UDPSocket {
 
     deinit { close(descriptor) }
 
-    private static func address(_ host: String, _ port: UInt16) -> sockaddr_in {
+    private static func address(_ host: String, _ port: UInt16) -> sockaddr_in? {
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = port.bigEndian
-        inet_pton(AF_INET, host, &address.sin_addr)
+        guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else { return nil }
         return address
     }
 
     /// Connects the UDP socket to a fixed peer so `send` and `receive` communicate only with that endpoint.
     public func connect(host: String, port: UInt16) -> Bool {
-        var address = UDPSocket.address(host, port)
+        guard var address = UDPSocket.address(host, port) else { return false }
         return withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 systemConnect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
@@ -137,11 +137,18 @@ public final class UDPSocket {
 
     /// Formatted error description for the most recent rejected `send`.
     public var lastSendErrorText: String {
-        "\(String(cString: strerror(lastSendError.code))) (error \(lastSendError.code)) on a datagram of \(lastSendError.size) bytes"
+        var buffer = [CChar](repeating: 0, count: 128)
+        let message: String
+        if strerror_r(lastSendError.code, &buffer, buffer.count) == 0 {
+            message = String(cString: buffer)
+        } else {
+            message = "unknown error"
+        }
+        return "\(message) (error \(lastSendError.code)) on a datagram of \(lastSendError.size) bytes"
     }
 
     public func send(_ bytes: Bytes, host: String, port: UInt16) {
-        var address = UDPSocket.address(host, port)
+        guard var address = UDPSocket.address(host, port) else { return }
         withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 _ = sendto(descriptor, bytes, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -166,24 +173,50 @@ public final class UDPSocket {
         return (bytes, String(cString: text))
     }
 
+    /// Clamps a duration in seconds to a non-negative `poll()` timeout in milliseconds.
+    static func pollMilliseconds(_ seconds: Double) -> Int32 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let ms = seconds * 1000
+        return ms >= Double(Int32.max) ? Int32.max : Int32(ms)
+    }
+
     /// Reads directly into uninitialized `Bytes` storage to avoid zero-filling
     /// or extra copies.
     private func receive(timeout seconds: Double, sender: UnsafeMutablePointer<sockaddr_in>?) -> Bytes? {
-        var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-        guard poll(&poller, 1, Int32(max(0, seconds) * 1000)) > 0 else { return nil }
-        let bytes = Bytes(unsafeUninitializedCapacity: UDPSocket.largestDatagram) { buffer, count in
-            var received = 0
-            if let sender {
-                var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-                received = sender.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    recvfrom(descriptor, buffer.baseAddress, buffer.count, 0, $0, &length)
-                }
-            } else {
-                received = recv(descriptor, buffer.baseAddress, buffer.count, 0)
+        let limitNs: UInt64 = seconds.isFinite && seconds > 0
+            ? UInt64(min(seconds, Double(Int32.max) / 1000) * 1e9)
+            : 0
+        let deadline = Uptime.nanoseconds &+ limitNs
+        while true {
+            let now = Uptime.nanoseconds
+            let remaining = limitNs == 0 ? 0 : (now < deadline ? Double(deadline - now) / 1e9 : 0)
+            var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&poller, 1, UDPSocket.pollMilliseconds(remaining))
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return nil
             }
-            count = max(0, received)
+            if ready == 0 { return nil }
+            var retry = false
+            let bytes = Bytes(unsafeUninitializedCapacity: UDPSocket.largestDatagram) { buffer, count in
+                let received: Int
+                if let sender {
+                    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    received = sender.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        recvfrom(descriptor, buffer.baseAddress, buffer.count, Int32(MSG_DONTWAIT), $0, &length)
+                    }
+                } else {
+                    received = recv(descriptor, buffer.baseAddress, buffer.count, Int32(MSG_DONTWAIT))
+                }
+                if received < 0, errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
+                    retry = true
+                }
+                count = max(0, received)
+            }
+            if !bytes.isEmpty { return bytes }
+            if retry, limitNs > 0, Uptime.nanoseconds < deadline { continue }
+            return nil
         }
-        return bytes.isEmpty ? nil : bytes
     }
 
     /// Raw values for `IFF_UP` and `IFF_LOOPBACK` (imported as C enum cases rather than integer macros on Linux/Android).

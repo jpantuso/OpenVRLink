@@ -23,6 +23,7 @@ public enum ReleaseNotes {
     // TODO: Remove these changes before App Store
 
     static let changes = [
+        Note("Improved network socket reliability, cancellation, and recovery from stalled connections"),
         Note("Hardened packet and stream parsing against malformed or truncated network data"),
         Note("(Hotfix) Added support for 2x2 atlases used on some AMD GPUs"),
         Note("Added support for OpenXR/Android. Currently support has been tested on Quest Pro, Play for Dream MR, and Galaxy XR.", only: .android),

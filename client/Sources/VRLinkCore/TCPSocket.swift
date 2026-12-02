@@ -34,22 +34,46 @@ public final class TCPSocket {
         var target = sockaddr_in()
         target.sin_family = sa_family_t(AF_INET)
         target.sin_port = port.bigEndian
-        inet_pton(AF_INET, address, &target.sin_addr)
+        guard inet_pton(AF_INET, address, &target.sin_addr) == 1 else {
+            close(descriptor)
+            return nil
+        }
         // Use a non-blocking connect with poll() so unreachable hosts time out promptly.
         let flags = fcntl(descriptor, F_GETFL)
-        _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)
+        guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            close(descriptor)
+            return nil
+        }
         let started = withUnsafePointer(to: &target) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 systemConnect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         if started != 0 {
-            var poller = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
-            var failure: Int32 = 0
-            var length = socklen_t(MemoryLayout<Int32>.size)
-            guard errno == EINPROGRESS, poll(&poller, 1, Int32(timeout * 1000)) > 0,
-                  getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &failure, &length) == 0, failure == 0
-            else {
+            guard errno == EINPROGRESS else {
+                close(descriptor)
+                return nil
+            }
+            let limitNs = UInt64(max(0, min(timeout.isFinite ? timeout : 0, Double(Int32.max) / 1000)) * 1e9)
+            let deadline = Uptime.nanoseconds &+ limitNs
+            var connected = false
+            while true {
+                let now = Uptime.nanoseconds
+                let remaining = now < deadline ? Double(deadline - now) / 1e9 : 0
+                var poller = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&poller, 1, UDPSocket.pollMilliseconds(remaining))
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready > 0 {
+                    var failure: Int32 = 0
+                    var length = socklen_t(MemoryLayout<Int32>.size)
+                    connected = getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &failure, &length) == 0 && failure == 0
+                }
+                break
+            }
+            guard connected else {
                 close(descriptor)
                 return nil
             }
@@ -57,6 +81,8 @@ public final class TCPSocket {
         _ = fcntl(descriptor, F_SETFL, flags)
         var on: Int32 = 1
         setsockopt(descriptor, Int32(IPPROTO_TCP), TCP_NODELAY, &on, socklen_t(MemoryLayout<Int32>.size))
+        var sendWait = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &sendWait, socklen_t(MemoryLayout<timeval>.size))
         #if canImport(Darwin)
         // Return EPIPE on writes to a closed peer instead of raising SIGPIPE.
         setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
@@ -78,6 +104,7 @@ public final class TCPSocket {
         var sent = 0
         while sent < bytes.count {
             let wrote = bytes.withUnsafeBytes { systemSend(descriptor, $0.baseAddress! + sent, bytes.count - sent, 0) }
+            if wrote < 0, errno == EINTR { continue }
             if wrote <= 0 { return false }
             sent += wrote
         }
@@ -117,7 +144,15 @@ enum Sockets {
     /// Polls `descriptors` for up to `timeout` seconds and returns a boolean per descriptor indicating read/close readiness.
     static func readable(_ descriptors: [Int32], timeout: Double) -> [Bool] {
         var pollers = descriptors.map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
-        _ = poll(&pollers, nfds_t(pollers.count), Int32(max(0, timeout) * 1000))
+        let limitNs = UInt64(max(0, min(timeout.isFinite ? timeout : 0, Double(Int32.max) / 1000)) * 1e9)
+        let deadline = Uptime.nanoseconds &+ limitNs
+        while true {
+            let now = Uptime.nanoseconds
+            let remaining = limitNs == 0 ? 0 : (now < deadline ? Double(deadline - now) / 1e9 : 0)
+            let ready = poll(&pollers, nfds_t(pollers.count), UDPSocket.pollMilliseconds(remaining))
+            if ready < 0, errno == EINTR { continue }
+            break
+        }
         return pollers.map { $0.revents & Int16(POLLIN | POLLHUP | POLLERR) != 0 }
     }
 }
