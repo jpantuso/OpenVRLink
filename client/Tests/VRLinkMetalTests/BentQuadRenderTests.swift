@@ -8,6 +8,7 @@ import XCTest
 import VRLinkCore
 import VRLinkMetal
 import VRLinkVideoToolbox
+import VRLinkVisionExperiments
 
 /// Verifies that depth-warped quads match flat quads from the rendering eye and produce depth parallax from a translated eye.
 final class BentQuadRenderTests: XCTestCase {

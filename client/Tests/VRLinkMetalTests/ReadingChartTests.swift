@@ -8,6 +8,7 @@ import XCTest
 import VRLinkCore
 import VRLinkMetal
 import VRLinkVideoToolbox
+import VRLinkVisionExperiments
 
 final class ReadingChartTests: XCTestCase {
     /// Extracts the luma plane of `frame` as rows of bytes ordered top-to-bottom.

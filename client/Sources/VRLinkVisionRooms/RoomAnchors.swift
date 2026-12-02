@@ -6,6 +6,7 @@
 import ARKit
 import QuartzCore
 import VRLinkCore
+import VRLinkVisionTracking
 import simd
 
 /// Manages ARKit `WorldAnchor` instances that keep saved rooms fixed in physical space.

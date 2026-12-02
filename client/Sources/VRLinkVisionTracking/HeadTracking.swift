@@ -19,7 +19,7 @@ public final class HeadTracking {
 
     private let session = ARKitSession()
     /// Shared with `RoomAnchors` so room world anchors use the same ARKit provider.
-    let worldTracking = WorldTrackingProvider()
+    public let worldTracking = WorldTrackingProvider()
 
     private let lock = NSLock()
     private var previous: (pose: Pose, time: TimeInterval)?

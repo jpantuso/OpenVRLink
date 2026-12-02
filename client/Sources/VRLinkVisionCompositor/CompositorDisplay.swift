@@ -9,7 +9,6 @@ import Metal
 import QuartzCore
 import SwiftUI
 import VRLinkAppleSession
-import VRLinkAppleNetwork
 import VRLinkCore
 import VRLinkVisionTracking
 import VRLinkMetal

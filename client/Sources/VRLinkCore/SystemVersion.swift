@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#if canImport(Darwin)
 import Foundation
-import VRLinkCore
 
 /// Platform, device model, and client version strings reported to the host
 /// during pairing and session setup.
@@ -59,3 +59,4 @@ public enum SystemVersion {
         DeviceIdentity(name: name, model: model, systemName: self.name, systemVersion: named, clientVersion: client)
     }
 }
+#endif

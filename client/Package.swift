@@ -54,7 +54,6 @@ let package = Package(
         // CompositorServices renderer for visionOS (empty on other platforms).
         .target(name: "VRLinkVisionCompositor", dependencies: [
             "VRLinkCore", "VRLinkVideoToolbox", "VRLinkMetal", "VRLinkVisionTracking", "VRLinkAppleSession",
-            "VRLinkAppleNetwork",
         ]),
         // Experimental visionOS features, including RealityKit stream rendering,
         // Spatial Persona face/gaze tracking, and calibration flows (empty on other platforms).
@@ -106,7 +105,7 @@ let package = Package(
         .testTarget(name: "VRLinkPanelTests", dependencies: ["VRLinkCore", "VRLinkPanel"]),
         .testTarget(name: "VRLinkOpenXRTests", dependencies: ["VRLinkCore", "VRLinkOpenXR"]),
         .testTarget(name: "VRLinkVideoToolboxTests", dependencies: ["VRLinkCore", "VRLinkVideoToolbox"]),
-        .testTarget(name: "VRLinkMetalTests", dependencies: ["VRLinkCore", "VRLinkVideoToolbox", "VRLinkMetal"]),
+        .testTarget(name: "VRLinkMetalTests", dependencies: ["VRLinkCore", "VRLinkVideoToolbox", "VRLinkMetal", "VRLinkVisionExperiments"]),
     ],
     cxxLanguageStandard: .cxx17
 )
