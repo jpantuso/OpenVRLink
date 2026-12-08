@@ -214,15 +214,9 @@ extension Primitives {
         }
 
         private func refillPad() {
-            if let encrypted = try? AES._ECB.encrypt(counter, using: symmetricKey) {
-                encrypted.withUnsafeBytes { src in
-                    pad.withUnsafeMutableBytes { dst in
-                        if let d = dst.baseAddress, let s = src.baseAddress {
-                            memcpy(d, s, min(src.count, Primitives.block))
-                        }
-                    }
-                }
-            } else {
+            // swift-crypto has no ECB mode; one block of ECB is the bare permutation.
+            pad.withUnsafeMutableBytes { dst in counter.withUnsafeBytes { dst.copyMemory(from: $0) } }
+            if (try? AES.permute(&pad, key: symmetricKey)) == nil {
                 pad.withUnsafeMutableBytes { if let d = $0.baseAddress { memset(d, 0, Primitives.block) } }
             }
             padOffset = 0

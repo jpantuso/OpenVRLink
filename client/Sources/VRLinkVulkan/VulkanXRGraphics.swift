@@ -639,12 +639,17 @@ public final class VulkanXRGraphics: XRGraphics {
         vkFreeMemory(device, imported.memory, nil)
     }
 
-    /// Returns a `VkImageView` for `picture`, importing its `AHardwareBuffer` on first use.
-    private func view(of picture: HardwarePicture, with commands: VkCommandBuffer?) throws -> VkImageView? {
-        // Android < 12 (API 31) lacks `AHardwareBuffer_getId`, so fall back to the buffer pointer address,
-        // which stays stable while pooled by `AImageReader`.
+    /// The key `imports` files `picture` under. Android < 12 (API 31) lacks `AHardwareBuffer_getId`,
+    /// so fall back to the buffer pointer address, which stays stable while pooled by `AImageReader`.
+    private func importKey(of picture: HardwarePicture) -> UInt64 {
         var id = UInt64(UInt(bitPattern: Int(bitPattern: picture.buffer)))
         if #available(Android 31, *) { AHardwareBuffer_getId(picture.buffer, &id) }
+        return id
+    }
+
+    /// Returns a `VkImageView` for `picture`, importing its `AHardwareBuffer` on first use.
+    private func view(of picture: HardwarePicture, with commands: VkCommandBuffer?) throws -> VkImageView? {
+        let id = importKey(of: picture)
         if let known = imports[id] {
             imports[id]?.lastUsed = frameCount
             if known.acquiredIn != frameCount {
@@ -1562,8 +1567,7 @@ public final class VulkanXRGraphics: XRGraphics {
                 let filled = draw.fill != nil
                 var size = (width: 1, height: 1)
                 if hostKey != nil, let pictures = frame?.pictures, pictures.indices.contains(draw.picture) {
-                    var id: UInt64 = 0
-                    if AHardwareBuffer_getId(pictures[draw.picture].buffer, &id) == 0, let cached = imports[id] {
+                    if let cached = imports[importKey(of: pictures[draw.picture])] {
                         size = (cached.width, cached.height)
                     } else {
                         var described = AHardwareBuffer_Desc()

@@ -137,13 +137,9 @@ public final class UDPSocket {
 
     /// Formatted error description for the most recent rejected `send`.
     public var lastSendErrorText: String {
-        var buffer = [CChar](repeating: 0, count: 128)
-        let message: String
-        if strerror_r(lastSendError.code, &buffer, buffer.count) == 0 {
-            message = String(cString: buffer)
-        } else {
-            message = "unknown error"
-        }
+        // `strerror_r` returns an `Int32` on Apple platforms and a `char *` on
+        // glibc and bionic, so use `strerror`, which has one signature everywhere.
+        let message = strerror(lastSendError.code).map { String(cString: $0) } ?? "unknown error"
         return "\(message) (error \(lastSendError.code)) on a datagram of \(lastSendError.size) bytes"
     }
 
