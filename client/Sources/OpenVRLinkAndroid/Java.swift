@@ -85,6 +85,12 @@ struct Java {
         return threw() ? nil : result != 0
     }
 
+    func float(_ target: jobject?, _ name: String, _ signature: String, _ arguments: [jvalue] = []) -> Float? {
+        guard let method = method(of: target, name, signature) else { return nil }
+        let result = calls.CallFloatMethodA(env, target, method, arguments)
+        return threw() ? nil : result
+    }
+
     func long(_ target: jobject?, _ name: String, _ signature: String, _ arguments: [jvalue] = []) -> Int64? {
         guard let method = method(of: target, name, signature) else { return nil }
         let result = calls.CallLongMethodA(env, target, method, arguments)
@@ -95,6 +101,18 @@ struct Java {
     func elements(_ array: jobject?) -> [jobject] {
         guard let array else { return [] }
         return (0..<calls.GetArrayLength(env, array)).compactMap { calls.GetObjectArrayElement(env, array, $0) }
+    }
+
+    /// Returns the elements of a Java `int[]` array.
+    func ints(_ array: jobject?) -> [Int32] {
+        guard let array else { return [] }
+        let count = Int(calls.GetArrayLength(env, array))
+        guard count > 0 else { return [] }
+        var values = [jint](repeating: 0, count: count)
+        values.withUnsafeMutableBufferPointer { buffer in
+            calls.GetIntArrayRegion(env, array, 0, jsize(count), buffer.baseAddress)
+        }
+        return threw() ? [] : values
     }
 
     @discardableResult
@@ -233,6 +251,51 @@ struct ActivityCalls {
         let intent = java.object(activity, "getIntent", "()Landroid/content/Intent;")
         let component = java.object(intent, "getComponent", "()Landroid/content/ComponentName;")
         return java.text(java.object(component, "getClassName", "()Ljava/lang/String;"))
+    }
+
+    /// Requests or releases pointer capture on the activity window and returns whether capture is active.
+    /// Under pointer capture, touchpad input arrives as `SOURCE_TOUCHPAD` motion events instead of moving a cursor.
+    func capturePointer(_ wanted: Bool) -> Bool {
+        let window = java.object(activity, "getWindow", "()Landroid/view/Window;")
+        guard let view = java.object(window, "getDecorView", "()Landroid/view/View;") else { return false }
+        let has = java.bool(view, "hasPointerCapture", "()Z") ?? false
+        if has != wanted { _ = java.void(view, wanted ? "requestPointerCapture" : "releasePointerCapture", "()V") }
+        return has
+    }
+
+    /// Returns whether any connected Android input device supports `source` (for example, `AINPUT_SOURCE_TOUCHPAD`).
+    func hasInputSource(_ source: Int32) -> Bool {
+        let ids = java.ints(java.staticObject("android/view/InputDevice", "getDeviceIds", "()[I"))
+        for id in ids {
+            let device = java.staticObject("android/view/InputDevice", "getDevice", "(I)Landroid/view/InputDevice;", [jvalue(i: id)])
+            if let sources = java.int(device, "getSources", "()I"), sources & source == source { return true }
+        }
+        return false
+    }
+
+    /// Returns the min/max range reported by `InputDevice.getMotionRange` for an axis (`AXIS_X` = 0, `AXIS_Y` = 1)
+    /// and input source.
+    func motionRange(device: Int32, axis: Int32, source: Int32) -> ClosedRange<Float>? {
+        let device = java.staticObject("android/view/InputDevice", "getDevice", "(I)Landroid/view/InputDevice;", [jvalue(i: device)])
+        let range = java.object(device, "getMotionRange", "(II)Landroid/view/InputDevice$MotionRange;", [jvalue(i: axis), jvalue(i: source)])
+        guard let low = java.float(range, "getMin", "()F"), let high = java.float(range, "getMax", "()F"), high > low else { return nil }
+        return low...high
+    }
+
+    /// Triggers a single vibration pulse at strength `0...1`. Requires the `VIBRATE` permission.
+    func vibrate(milliseconds: Int64, strength: Float) {
+        guard let vibrator = java.object(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
+                                         [jvalue(l: java.string("vibrator"))]) else { return }
+        let effect = java.staticObject("android/os/VibrationEffect", "createOneShot", "(JI)Landroid/os/VibrationEffect;",
+                                       [jvalue(j: milliseconds), jvalue(i: Int32(max(1, min(255, strength * 255))))])
+        guard let effect else { return }
+        // Use USAGE_PHYSICAL_EMULATION (API 33) so haptics still play on headsets that suppress touch feedback.
+        if let usage = java.staticObject("android/os/VibrationAttributes", "createForUsage", "(I)Landroid/os/VibrationAttributes;",
+                                         [jvalue(i: 34)]),
+           java.void(vibrator, "vibrate", "(Landroid/os/VibrationEffect;Landroid/os/VibrationAttributes;)V", [jvalue(l: effect), jvalue(l: usage)]) {
+            return
+        }
+        java.void(vibrator, "vibrate", "(Landroid/os/VibrationEffect;)V", [jvalue(l: effect)])
     }
 
     func packageName() -> String? {

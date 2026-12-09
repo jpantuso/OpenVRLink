@@ -17,6 +17,7 @@
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <android/sensor.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
@@ -25,6 +26,9 @@
 
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
+
+// Expose the sensor event data array, which lives in an anonymous union that Swift cannot import directly.
+static inline const float *CAndroidSensorValues(const ASensorEvent *event) { return event->data; }
 #endif
 
 #endif

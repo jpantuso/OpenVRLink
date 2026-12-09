@@ -18,6 +18,8 @@ public struct HeadsetQuirks: Equatable {
         case pico, galaxyXR, lynx, vive, yvr, playForDream
         /// Valve's Steam Frame, where Android apps run in its Lepton container.
         case steamFrame
+        /// XREAL Aura glasses, which run Android XR on a handheld compute puck.
+        case xrealAura
         case unknown
     }
 
@@ -177,7 +179,7 @@ public struct HeadsetQuirks: Equatable {
             case .galaxyXR: own = GripOffset(z: 0.055)
             case .quest, .quest2, .quest3, .quest3S, .questPro: return GripOffset()
             // Play For Dream controllers use a dedicated host-side grip offset in ControllerState.gripOffset.
-            case .lynx, .yvr, .playForDream, .steamFrame, .unknown: return GripOffset()
+            case .lynx, .yvr, .playForDream, .steamFrame, .xrealAura, .unknown: return GripOffset()
             }
             // Apply the headset's offset to ALVR's common grip pose, then the inverse of Quest's offset.
             let identity = Pose(position: Vec3(0, 0, 0), right: Vec3(1, 0, 0), up: Vec3(0, 1, 0), forward: Vec3(0, 0, -1))
@@ -220,6 +222,9 @@ public struct HeadsetQuirks: Equatable {
         if headset == .playForDream { undoRangeStretch = true }
     }
 
+    /// Default motion sensor placement for this headset when `Settings.sensorPlacement` is `nil`.
+    public var sensorPlacement: SensorPlacement { headset == .xrealAura ? .hand : .head }
+
     /// Identifies a headset from Android's `Build` fields (`ro.product.manufacturer`, `.model`, `.device`,
     /// and `.name`).
     public static func identify(manufacturer: String, model: String, device: String, product: String) -> Headset {
@@ -237,6 +242,11 @@ public struct HeadsetQuirks: Equatable {
         case ("samsung", "xrvst2"): return .galaxyXR
         case ("valve", _): return .steamFrame
         default: break
+        }
+        // XREAL's Build fields are unconfirmed, so match loosely. Its other Android device, the Beam Pro, does
+        // not run OpenXR apps.
+        if manufacturer.lowercased().contains("xreal") || [model, product, device].contains(where: { $0.lowercased().contains("aura") }) {
+            return .xrealAura
         }
         // Match Lynx headsets loosely by manufacturer/model/product until exact Build fields are confirmed.
         if [manufacturer, model, product].contains(where: { $0.lowercased().contains("lynx") }) { return .lynx }

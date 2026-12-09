@@ -72,6 +72,7 @@ public final class XRInstance {
         "XR_EXT_hand_interaction",           // hand aim ray and pinch actions for panel UI
         "XR_EXT_eye_gaze_interaction",       // eye gaze for foveated encoding and social gaze
         "XR_ANDROID_face_tracking",
+        "XR_ANDROID_mouse_interaction",      // trackpad click input on Android XR compute pucks or mice
         "XR_FB_hand_tracking_aim",           // system hand gestures (such as Quest's left-hand menu pinch)
         "XR_FB_display_refresh_rate",
         "XR_FB_color_space",                 // declare content color primaries on wide-gamut displays

@@ -385,6 +385,66 @@ Touch Pro models to SteamVR. Unrecognized interaction profiles fall back to
 Quest 2 Touch. `HeadsetQuirks.gripOffset`, which maps non-Quest grip poses onto
 the Quest Touch frame, is only applied when reporting a Touch-family controller.
 
+On Android, the device's motion sensor can act as a 3DoF VR controller via
+`SensorPointer` and `MotionSensorReader`. This is designed for glasses that
+tether to a handheld compute puck (such as the XREAL Aura), where the motion
+sensor and trackpad sit in the puck instead of the headset. At startup, the
+Android client checks for both a `SOURCE_TOUCHPAD` input device and an IMU
+before showing the panel's Input tab or enabling controller emulation. When
+puck controller emulation is enabled, the panel shows an initial recenter
+prompt on startup ("Point the trackpad here and click") before entering the
+main tabs. In the Input tab, you can toggle between no controller emulation and
+using the puck trackpad as a controller, pick left or right hand, recenter, and
+adjust press sensitivity; `HeadsetQuirks.sensorPlacement` sets the default for
+known devices. Because the sensor only reports orientation (using
+Android's game rotation vector, or fusing gyroscope and accelerometer readings
+when no rotation vector is available), the controller anchors to the tracked
+palm of the assigned hand, or falls back to a fixed spot in front of the chest
+when that hand is not tracked. Its heading aligns with the head on the first
+reading and whenever you recenter, and its grip pose pitches up by the Quest
+Touch aim-to-grip angle so SteamVR draws the pointer ray along the puck. Click
+input comes from `XR_ANDROID_mouse_interaction`, pointer buttons, or Enter-style
+keys sent to the immersive activity. `XRInput.heldSensor` replaces hand tracking
+on that side for the host stream unless an OpenXR controller is active there,
+while keeping the hand's own pointer active on the panel.
+
+While handheld mode is active, the immersive window requests Android pointer
+capture so the touchpad delivers raw `SOURCE_TOUCHPAD` finger events. Once a
+touchpad event arrives, the puck only takes over from hand tracking while the
+pad is touched or clicked (plus a 0.4 s linger window), leaving hand tracking
+active the rest of the time. Because pointer capture disables Android's default
+tap-to-click behavior and the Aura's IQS9150 trackpad has no physical click
+switch, `SensorPointer` detects taps and presses directly. A quick tap pulls
+the trigger briefly, and tapping followed immediately by another touch holds it
+until you lift your finger. The Android input loop polls every 4 ms and replays
+batched historical touch samples with their original timestamps so short taps
+are not missed. Capacitive touchpads measure contact area rather than physical
+force (a flat thumb can read as high as a hard fingertip press), so a firm press
+is detected as a rapid rise to `Settings.sensorPressRise` times the touch's
+resting baseline, releasing once pressure drops halfway back. Because pressing
+down nudges the puck, `SensorPointer` locks the aim ray to where it pointed
+just before the press until the puck turns more than a few degrees, and delays
+trigger presses for 0.1 s after the controller first appears so the host sees
+the button transition down.
+
+Once `InputDevice.getMotionRange` reports the touchpad dimensions (passed to
+`SensorPointer.padSpans`), the surface splits into Touch-style zones. Resting a
+finger on the outer 10% edge (left edge for right hand, right edge for left
+hand) squeezes the grip, and pressing firmly there also pulls the trigger. The
+bottom 20% acts as the menu button in the left hand, or immediately toggles the
+panel in the right hand (`XRInput.takePanelAsk`) since SteamVR only has a left
+menu button. The top third maps to the upper and lower face buttons (B on the
+left and A on the right for the right hand; Y and X for the left hand). The
+remaining center area acts as both the trigger and a relative thumbstick,
+reaching full deflection at 20% of the pad's shorter dimension from where your
+thumb entered that zone. Sliding off the stick zone releases the stick, while
+an active click stays locked to the zone where it started. Resting your thumb
+in any zone also reports the matching capacitive touch state.
+
+The puck's vibrator (`ActivityCalls.vibrate` using `USAGE_PHYSICAL_EMULATION`)
+gives a short haptic tick when a click starts or a held click releases, and
+plays host haptic pulses for the assigned hand (`XRInput.sensorHaptic`).
+
 `XRInput` defines a single action set covering `ControllerState` inputs, with
 suggested bindings for Oculus Touch, Touch Pro, Meta Touch Plus, Pico Neo 3,
 Pico 4, Vive Focus 3, Valve Index, YVR Touch (used by YVR and Play For Dream
@@ -610,7 +670,8 @@ tracked hand look like a controller to the host.
 
 The panel stays up until the first video frame is decoded. Holding the menu
 button for 0.8 s shows or hides the panel during an active stream, while short
-presses still go to SteamVR. Hand tracking does not have a gesture to reopen the
+presses still go to SteamVR. The platform system button (Android's back
+button) does the same without a controller. Hand tracking does not have a gesture to reopen the
 panel yet, so without controllers it only reappears after the stream ends.
 
 Dear ImGui (`CImGui`, v1.91.9b) is vendored with build flags at the bottom of

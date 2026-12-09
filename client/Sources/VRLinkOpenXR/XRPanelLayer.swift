@@ -58,8 +58,8 @@ public final class XRPanelLayer {
     var swapchain: XRSwapchain?
     /// Pose of the quad's center with +Z facing the user, or `nil` when unpositioned.
     var pose: Pose?
-    /// Active pointing hand; switches to the other hand when it presses or when the current hand points away.
-    var pointing = Side.right
+    /// Index of the active pointing ray; switches to another ray when it presses or when this one misses.
+    var pointing = Side.right.rawValue
     var menuHeldSince: UInt64?
     var menuReported = false
 
@@ -90,7 +90,8 @@ public final class XRPanelLayer {
         return (x * Float(width), y * Float(height))
     }
 
-    /// Selects the active panel pointer for this frame from the left and right hand rays.
+    /// Selects the active panel pointer for this frame from the available rays (left hand, right hand, plus any
+    /// extra pointers such as a handheld motion sensor).
     func pointer(from rays: [XRInput.Pointer?]) -> (x: Float, y: Float, pressed: Bool)? {
         guard let pose else { return nil }
         let hits = rays.map { ray in
@@ -98,12 +99,13 @@ public final class XRPanelLayer {
                 XRPanelLayer.hit(found.ray, on: pose, metersWide: metersWide, width: width, height: height).map { ($0, found.press > 0.6) }
             }
         }
-        let other = pointing == .left ? Side.right : Side.left
-        // Switch to the other hand if it presses while the active hand isn't pressing, or if the active hand misses.
-        if let theirs = hits[other.rawValue], theirs.1 && hits[pointing.rawValue]?.1 != true || hits[pointing.rawValue] == nil {
+        let mine = hits.indices.contains(pointing) ? hits[pointing] : nil
+        // Switch to another ray if it presses while the active one isn't pressing, or if the active one misses.
+        if mine?.1 != true, let other = hits.indices.first(where: { $0 != pointing && hits[$0]?.1 == true })
+            ?? (mine == nil ? hits.indices.first { hits[$0] != nil } : nil), let theirs = hits[other] {
             pointing = other
             return (theirs.0.x, theirs.0.y, theirs.1)
         }
-        return hits[pointing.rawValue].map { ($0.0.x, $0.0.y, $0.1) }
+        return mine.map { ($0.0.x, $0.0.y, $0.1) }
     }
 }

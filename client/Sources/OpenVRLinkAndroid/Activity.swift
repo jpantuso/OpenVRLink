@@ -71,6 +71,17 @@ final class App: @unchecked Sendable {
     /// between polls. Guarded by `lock`.
     private var backDown = false, backHeldUntil: UInt64 = 0
     private var keysNoted: Set<Int32> = []
+    /// Reads the device motion sensor for `SensorPointer` when configured as a handheld controller.
+    private var sensor: MotionSensorReader?
+    /// Default motion sensor placement for this headset.
+    private var usualSensorPlacement = SensorPlacement.head
+    /// Whether the immersive session is using the motion sensor as a controller, so input events route to it. Guarded by `lock`.
+    private var sensorPoints = false
+    private var motionSourcesNoted: Set<Int32> = []
+    /// Whether the immersive window currently holds pointer capture, plus a loop-iteration countdown until the next check. Guarded by `lock`.
+    private var pointerCaptured = false, captureCheckIn = 0
+    /// Input device ID of a captured touchpad whose axis ranges have not been queried yet.
+    private var padToMeasure: Int32?, padsMeasured: Set<Int32> = []
 
     private var immersive: UnsafeMutablePointer<ANativeActivity>?
     private var quitImmersive: (() -> Void)?
@@ -81,6 +92,18 @@ final class App: @unchecked Sendable {
     private var audio: AudioOutput?
     /// Low-latency `WifiManager.WifiLock` held while streaming. Guarded by `lock`.
     private var wifiLock: jobject?
+
+    /// Key codes treated as primary clicks for the handheld motion-sensor controller.
+    static let clickKeys: Set<Int32> = [Int32(AKEYCODE_DPAD_CENTER), Int32(AKEYCODE_ENTER), Int32(AKEYCODE_NUMPAD_ENTER), Int32(AKEYCODE_BUTTON_A)]
+
+    /// `AINPUT_SOURCE_TOUCHPAD` delivers raw finger positions when pointer capture is active.
+    static let touchpadSource = Int32(AINPUT_SOURCE_TOUCHPAD)
+
+    /// Returns the event timestamp on the `Uptime` clock, or the current time if the timestamp is out of range.
+    static func time(of event: Int64) -> UInt64 {
+        let now = Uptime.nanoseconds, then = UInt64(max(0, event))
+        return then <= now && now - then < 200_000_000 ? then : now
+    }
 
     private static func property(_ name: String) -> String {
         var value = [CChar](repeating: 0, count: 92)        // PROP_VALUE_MAX
@@ -159,6 +182,20 @@ final class App: @unchecked Sendable {
             // The build number is the last two digits of the version code (client/android/build.sh).
             panel.showReleaseNotes(for: version + (build.map { " build \($0 % 100)" } ?? ""), on: .android)
         }
+        let package = (with(activity) { $0.packageName() } ?? nil) ?? "org.openvrlink.client"
+        let hasTrackpad = with(activity) { $0.hasInputSource(App.touchpadSource) } ?? false
+        let hasIMU = MotionSensorReader.hasIMU(package: package)
+        Log.note("input: trackpad \(hasTrackpad ? "detected" : "not detected"), IMU \(hasIMU ? "detected" : "not detected")")
+        if hasTrackpad && hasIMU {
+            let sensor = MotionSensorReader(package: package)
+            self.sensor = sensor
+            usualSensorPlacement = usualQuirks.sensorPlacement
+            panel.motionSensor = Panel.MotionSensor(usual: usualSensorPlacement, recenter: { sensor.pointer.recenter() },
+                                                    status: { sensor.status }, takeClick: { sensor.pointer.takeClick() })
+            if (model.settings.sensorPlacement ?? usualSensorPlacement) == .hand {
+                panel.asksRecenter = true
+            }
+        }
         self.panel = panel
         model.search()
 
@@ -175,6 +212,9 @@ final class App: @unchecked Sendable {
         callbacks?.pointee.onResume = { _ in App.shared.paused(false) }
         callbacks?.pointee.onNativeWindowCreated = { activity, window in App.shared.window(activity, window) }
         callbacks?.pointee.onNativeWindowDestroyed = { activity, _ in App.shared.window(activity, nil) }
+        callbacks?.pointee.onWindowFocusChanged = { activity, focused in
+            Log.note("activity: \(activity == App.shared.immersive ? "immersive" : "flat") window \(focused != 0 ? "gained" : "lost") focus")
+        }
         callbacks?.pointee.onInputQueueCreated = { activity, queue in App.shared.input(activity, queue, attached: true) }
         callbacks?.pointee.onInputQueueDestroyed = { activity, queue in App.shared.input(activity, queue, attached: false) }
 
@@ -447,6 +487,45 @@ final class App: @unchecked Sendable {
             self?.audio = nil
             self?.holdWifi(false, from: activity)
         }
+        // Use the device motion sensor as a 3DoF controller when handheld mode is selected in the Input tab.
+        if let sensor {
+            let usual = usualSensorPlacement
+            platform.heldSensor = { [weak self, model] head, palms, clicked in
+                let settings = model.settings
+                let held = (settings.sensorPlacement ?? usual) == .hand
+                sensor.want(held)
+                if let self {
+                    lock.lock()
+                    sensorPoints = held
+                    lock.unlock()
+                }
+                guard held else { return nil }
+                let side = settings.sensorInLeftHand ? Side.left : .right
+                sensor.pointer.inLeftHand = side == .left
+                sensor.pointer.pressRise = settings.sensorPressRise
+                let controller = sensor.pointer.controller(head: head, hand: palms[side.rawValue], clicked: clicked)
+                // Suppress the puck's ray and cursor while recentering so its uncalibrated cursor doesn't mislead aim.
+                if panel.asksRecenter { return nil }
+                return controller.map { (side, $0) }
+            }
+            // Play click feedback and host haptics on the device's vibrator using a background queue so
+            // input polling never blocks on JNI calls.
+            let buzzes = DispatchQueue(label: "openvrlink.vibrator")
+            let buzz = { [weak self] (milliseconds: Int64, strength: Float) in
+                buzzes.async { [weak self] in
+                    guard let app = self else { return }
+                    app.lock.lock()
+                    let activity = app.immersive ?? app.flat
+                    app.lock.unlock()
+                    if let activity { _ = app.with(activity) { $0.vibrate(milliseconds: milliseconds, strength: strength) } }
+                }
+            }
+            sensor.pointer.onClick = { buzz(12, $0) }
+            platform.sensorHaptic = { pulse in
+                guard pulse.amplitude > 0 else { return }
+                buzz(Int64(max(10, min(500, pulse.seconds * 1000))), pulse.amplitude)
+            }
+        }
         platform.startMicrophone = { [weak self] sink in self?.startMicrophone(into: sink, from: activity) }
         platform.stopMicrophone = { [weak self] in
             guard let self else { return }
@@ -460,6 +539,7 @@ final class App: @unchecked Sendable {
         defer {
             // Restore panel and model callbacks for the 2D window when the immersive session exits.
             NetworkInterfaces.bind = nil
+            sensor?.want(false)
             panel.showsPointer = false
             panel.hint = ""
             panel.pointer = nil
@@ -467,6 +547,7 @@ final class App: @unchecked Sendable {
             model.startStream = { [weak self] _ in self?.enterImmersive() }
             if model.state.phase != .choosing { model.streamEnded("Not connected") }
             lock.lock()
+            sensorPoints = false
             quitImmersive = nil
             flatNeedsPicture = true
             let stillThere = immersive == activity
@@ -619,6 +700,53 @@ final class App: @unchecked Sendable {
                         if down { backHeldUntil = Uptime.nanoseconds + 150_000_000 }
                         handled = 1
                     }
+                    // A puck trackpad may report clicks as key events instead of pointer buttons.
+                    if sensorPoints, queue != flatQueue, App.clickKeys.contains(key) {
+                        sensor?.pointer.press(down)
+                        handled = 1
+                    }
+                }
+                if queue != flatQueue, AInputEvent_getType(event) == Int32(AINPUT_EVENT_TYPE_MOTION) {
+                    let source = AInputEvent_getSource(event), action = AMotionEvent_getAction(event) & Int32(AMOTION_EVENT_ACTION_MASK)
+                    if motionSourcesNoted.insert(source).inserted {
+                        Log.note("input: first pointer event in the immersive session from source 0x\(String(source, radix: 16)), action \(action)")
+                    }
+                    if sensorPoints, source & App.touchpadSource == App.touchpadSource {
+                        let device = AInputEvent_getDeviceId(event)
+                        if padsMeasured.insert(device).inserted { padToMeasure = device }
+                        // Under pointer capture, touchpad events report raw finger positions and button state.
+                        switch action {
+                        case Int32(AMOTION_EVENT_ACTION_UP), Int32(AMOTION_EVENT_ACTION_CANCEL):
+                            sensor?.pointer.touch(false, at: App.time(of: AMotionEvent_getEventTime(event)))
+                        case Int32(AMOTION_EVENT_ACTION_DOWN), Int32(AMOTION_EVENT_ACTION_MOVE), Int32(AMOTION_EVENT_ACTION_POINTER_DOWN),
+                             Int32(AMOTION_EVENT_ACTION_POINTER_UP):
+                            // Replay batched historical samples with their original timestamps so short taps and presses aren't missed.
+                            for earlier in 0..<AMotionEvent_getHistorySize(event) {
+                                sensor?.pointer.touch(true, x: AMotionEvent_getHistoricalX(event, 0, earlier),
+                                                      y: AMotionEvent_getHistoricalY(event, 0, earlier),
+                                                      pressure: AMotionEvent_getHistoricalPressure(event, 0, earlier),
+                                                      at: App.time(of: AMotionEvent_getHistoricalEventTime(event, earlier)))
+                            }
+                            sensor?.pointer.touch(true, x: AMotionEvent_getX(event, 0), y: AMotionEvent_getY(event, 0),
+                                                  pressure: AMotionEvent_getPressure(event, 0),
+                                                  at: App.time(of: AMotionEvent_getEventTime(event)))
+                        default:
+                            break
+                        }
+                        // Forward physical button state for touchpads that have a clickable button.
+                        sensor?.pointer.press(AMotionEvent_getButtonState(event) & Int32(AMOTION_EVENT_BUTTON_PRIMARY) != 0)
+                        handled = 1
+                    } else if sensorPoints {
+                        switch action {
+                        case Int32(AMOTION_EVENT_ACTION_DOWN), Int32(AMOTION_EVENT_ACTION_BUTTON_PRESS):
+                            sensor?.pointer.press(true)
+                        case Int32(AMOTION_EVENT_ACTION_UP), Int32(AMOTION_EVENT_ACTION_BUTTON_RELEASE), Int32(AMOTION_EVENT_ACTION_CANCEL):
+                            sensor?.pointer.press(false)
+                        default:
+                            break
+                        }
+                        handled = 1
+                    }
                 }
                 if queue == flatQueue, AInputEvent_getType(event) == Int32(AINPUT_EVENT_TYPE_MOTION), let panel {
                     let x = AMotionEvent_getX(event, 0) / flatSize.width * Float(panel.width)
@@ -643,12 +771,49 @@ final class App: @unchecked Sendable {
         }
     }
 
+    /// Maintains pointer capture on the immersive window while using the motion sensor as a controller so the
+    /// touchpad delivers raw finger events. Android drops capture whenever the window loses focus, so this
+    /// re-checks roughly once per second.
+    private func followPointerCapture() {
+        lock.lock()
+        captureCheckIn -= 1
+        let due = captureCheckIn <= 0
+        if due { captureCheckIn = sensorPoints && immersive != nil ? 250 : 60 }
+        let activity = immersive, wanted = sensorPoints, had = pointerCaptured, pad = padToMeasure
+        let any = immersive ?? flat, sensor = sensor
+        padToMeasure = nil
+        lock.unlock()
+        if let pad, let any {
+            // Query touchpad axis ranges so SensorPointer can map finger positions to button zones.
+            let spans = with(any) { calls in
+                [0, 1].map { calls.motionRange(device: pad, axis: $0, source: App.touchpadSource) }
+            } ?? []
+            if spans.count == 2, let across = spans[0], let along = spans[1] {
+                sensor?.pointer.padSpans(x: across, y: along)
+                Log.note("input: trackpad axis ranges x=\(across), y=\(along)")
+            } else {
+                Log.note("input: trackpad did not report axis ranges; mapping entire surface to trigger")
+            }
+        }
+        guard due, let activity, wanted || had else { return }
+        let has = with(activity) { $0.capturePointer(wanted) } ?? false
+        if has != had { Log.note("input: pointer capture \(has ? "active" : wanted ? "inactive; requesting" : "released")") }
+        lock.lock()
+        pointerCaptured = has
+        lock.unlock()
+    }
+
     /// Polls input queues and renders the panel into the 2D window whenever the immersive session is not active.
     private func windowLoop() {
+        var turns = 0
         while true {
+            followPointerCapture()
             lock.lock()
             drainInput()
-            if let window = flatWindow, let panel, panelLock.try() {
+            // Keep redrawing the 2D window at ~60 Hz even when polling touchpad input at 250 Hz.
+            turns &+= 1
+            let draws = !(sensorPoints && immersive != nil) || turns % 4 == 0
+            if draws, let window = flatWindow, let panel, panelLock.try() {
                 panel.pointer = touch
                 if touchLingers > 0 {
                     touchLingers -= 1
@@ -659,8 +824,10 @@ final class App: @unchecked Sendable {
                 }
                 panelLock.unlock()
             }
+            // Poll faster (4 ms) when using a handheld trackpad so tap and press timing stays responsive.
+            let quick = sensorPoints && immersive != nil
             lock.unlock()
-            usleep(16_000)
+            usleep(quick ? 4_000 : 16_000)
         }
     }
 

@@ -104,6 +104,19 @@ float igAvailableWidth(void);
 float igAvailableHeight(void);
 float igTextWidth(const char *text);
 float igFrameHeight(void);
+void igCursorScreenPos(float *x, float *y);
+void igDrawRectFilled(float x0, float y0, float x1, float y1, float rounding, uint32_t color);
+void igDrawRect(float x0, float y0, float x1, float y1, float rounding, float thickness, uint32_t color);
+/// Fills the axis-aligned rectangle `(rx0, ry0)-(rx1, ry1)` clipped to the rounded rectangle
+/// `(clipX0, clipY0)-(clipX1, clipY1)` with corner radius `clipRounding`.
+void igDrawRectFilledInRounded(float rx0, float ry0, float rx1, float ry1,
+                               float clipX0, float clipY0, float clipX1, float clipY1,
+                               float clipRounding, uint32_t color);
+void igDrawLine(float x0, float y0, float x1, float y1, float thickness, uint32_t color);
+void igDrawCircle(float cx, float cy, float radius, float thickness, uint32_t color);
+void igDrawTextCentered(float cx, float cy, float fontScale, uint32_t color, const char *text);
+void igDrawTextLeft(float leftX, float cy, float fontScale, uint32_t color, const char *text);
+void igDrawTextRight(float rightX, float cy, float fontScale, uint32_t color, const char *text);
 
 #ifdef __cplusplus
 }

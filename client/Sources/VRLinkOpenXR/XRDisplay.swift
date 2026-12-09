@@ -637,6 +637,7 @@ public final class XRDisplay<Graphics: XRGraphics> {
             }
         case XR_SESSION_STATE_STOPPING:
             running = false
+            drawnFor = nil
             onPaused?()
             // Wait for any in-flight tracking poll to finish before ending the OpenXR session.
             runPassthrough(false)
@@ -674,10 +675,16 @@ public final class XRDisplay<Graphics: XRGraphics> {
     /// Builds a `DeviceProfile` from head-relative eye views, swapchain resolution, and display refresh rate.
     private func measure(at time: XrTime, period: Double) -> DeviceProfile? {
         guard let views = locateViews(at: time, in: headSpace) else { return nil }
+        let turned = views.map { Pose($0.pose) }
+        let apart = (turned[1].position.x - turned[0].position.x) * 1000
+        // Reject placeholder views that some runtimes return before the displays finish waking up (for example,
+        // 0 mm IPD or degenerate FOV while resuming a session).
+        guard apart > 10, apart < 120,
+              views.allSatisfy({ $0.fov.angleRight > $0.fov.angleLeft + 0.05 && $0.fov.angleUp > $0.fov.angleDown + 0.05 })
+        else { return nil }
         var profile = DeviceProfile()
         // Report parallel forward-facing eye poses to the host with frusta widened to enclose canted displays
         // (matching CompositorDisplay.measure), while rendering still uses the exact canted XrView poses.
-        let turned = views.map { Pose($0.pose) }
         profile.eyesInHead = turned.map { Pose(position: $0.position, right: Vec3(1, 0, 0), up: Vec3(0, 1, 0), forward: Vec3(0, 0, -1)) }
         profile.eyeFrusta = zip(views, turned).map { Frustum($0.fov).enclosing(turnedAs: $1) }
         profile.eyePixels = recommended
@@ -693,7 +700,6 @@ public final class XRDisplay<Graphics: XRGraphics> {
         } else {
             profile.refreshHz = Float((1 / period).rounded())
         }
-        let apart = (turned[1].position.x - turned[0].position.x) * 1000
         log(String(format: "openxr: eyes %.1f mm apart, left eye tangents left %.2f right %.2f down %.2f up %.2f, %.0f Hz",
                    apart, profile.eyeFrusta[0].left, profile.eyeFrusta[0].right, profile.eyeFrusta[0].down,
                    profile.eyeFrusta[0].up, profile.refreshHz))
@@ -736,7 +742,9 @@ public final class XRDisplay<Graphics: XRGraphics> {
             panel?.pose = nil
             onSpaceChanged?()
         }
-        if !measured, let profile = measure(at: time, period: period) {
+        // Wait until the session is actively rendering (`shouldRender != 0`) before measuring eye separation and
+        // FOV, since runtimes may return placeholder views during `XR_SESSION_STATE_SYNCHRONIZED`.
+        if !measured, timing.shouldRender != 0, let profile = measure(at: time, period: period) {
             measured = true
             onReady?(profile)
         }
@@ -1143,10 +1151,13 @@ public final class XRDisplay<Graphics: XRGraphics> {
         guard let panel, let swapchain = panel.swapchain else { return nil }
         let calls = instance.calls
         // Fire `onMenuHeld` once when the menu button has been held for `holdSeconds`.
-        let menu = input.hands().contains { hand in
+        // Include the platform system button directly so devices without a left controller can still open the panel.
+        let menu = input.systemButton?() == true || input.hands().contains { hand in
             if case .controller(let state)? = hand { return state.menuButton }
             return false
         }
+        // Toggle the panel immediately when the handheld sensor's menu/panel zone is pressed in the right hand.
+        if input.takePanelAsk() { panel.onMenuHeld?() }
         if !menu {
             panel.menuHeldSince = nil
             panel.menuReported = false

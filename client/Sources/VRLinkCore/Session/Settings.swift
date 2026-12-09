@@ -91,6 +91,16 @@ public struct Settings: Codable, Equatable {
     /// This is off by default because changing refresh rates causes a brief hitch and resets the host's video encoder.
     public var lowerRateWhenHot = false
 
+    /// Where the device's motion sensor is located, or `nil` to use the headset default
+    /// (`HeadsetQuirks.sensorPlacement`). When set to `.hand`, the device acts as a 3DoF controller (`SensorPointer`).
+    public var sensorPlacement: SensorPlacement?
+    /// Whether the handheld motion sensor is held in the left hand (default is right hand).
+    public var sensorInLeftHand = false
+    /// Pressure multiplier over resting contact needed to trigger a firm press on the trackpad
+    /// (`SensorPointer.pressRise`).
+    public var sensorPressRise: Float = 1.5
+    public static let sensorPressRiseRange: ClosedRange<Float> = 1.1...3
+
     /// Per-option `HeadsetQuirks` overrides keyed by `HeadsetQuirks.options` key, formatted for
     /// `HeadsetQuirks.apply`. Omitted keys use the headset's defaults; changes take effect on next app launch.
     public var quirkOverrides: [String: String] = [:]
@@ -131,6 +141,9 @@ public struct Settings: Codable, Equatable {
         read(.showDepth, into: &showDepth)
         read(.lowerRateWhenHot, into: &lowerRateWhenHot)
         read(.quirkOverrides, into: &quirkOverrides)
+        if let found = try? saved.decodeIfPresent(SensorPlacement.self, forKey: .sensorPlacement) { sensorPlacement = found }
+        read(.sensorInLeftHand, into: &sensorInLeftHand)
+        read(.sensorPressRise, into: &sensorPressRise)
         if let found = try? saved.decodeIfPresent(GazeCalibration.self, forKey: .gazeCalibration) { gazeCalibration = found }
         self = tidied()
     }
@@ -155,6 +168,7 @@ public struct Settings: Codable, Equatable {
         out.chromaKeyColor = out.chromaKeyColor.map { max(0, min(1, $0)) }
         out.chromaKeyFar = max(0.001, min(1, out.chromaKeyFar))
         out.chromaKeyNear = max(0, min(out.chromaKeyFar - 0.001, out.chromaKeyNear))
+        out.sensorPressRise = max(Settings.sensorPressRiseRange.lowerBound, min(Settings.sensorPressRiseRange.upperBound, out.sensorPressRise))
         out.fovScaleHorizontal = max(Settings.fovScaleRange.lowerBound, min(Settings.fovScaleRange.upperBound, out.fovScaleHorizontal))
         out.fovScaleVertical = max(Settings.fovScaleRange.lowerBound, min(Settings.fovScaleRange.upperBound, out.fovScaleVertical))
         return out

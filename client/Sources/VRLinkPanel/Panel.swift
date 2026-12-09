@@ -24,6 +24,39 @@ public final class Panel {
     public var quirks: HeadsetQuirks?
     /// Active quirks from app startup, used to indicate pending changes that require a restart.
     public var quirksInEffect: HeadsetQuirks?
+    /// Motion sensor controls and status shown in the Input tab.
+    public struct MotionSensor {
+        /// Default sensor placement for this headset when the user has not overridden it.
+        public var usual: SensorPlacement
+        /// Realigns the handheld pointer ray with the current head direction.
+        public var recenter: () -> Void
+        /// Short status line describing the active motion sensor.
+        public var status: () -> String
+        /// Returns and clears whether the trackpad was clicked since the last check, used to confirm recentering.
+        public var takeClick: () -> Bool
+
+        public init(usual: SensorPlacement, recenter: @escaping () -> Void, status: @escaping () -> String,
+                    takeClick: @escaping () -> Bool = { false }) {
+            self.usual = usual
+            self.recenter = recenter
+            self.status = status
+            self.takeClick = takeClick
+        }
+    }
+
+    /// Device motion sensor configuration, or `nil` to hide the Input tab on platforms without a trackpad + IMU.
+    public var motionSensor: MotionSensor?
+    private let recenterLock = NSLock()
+    private var recenterAsked = false
+    /// When `true` and trackpad controller emulation is active, shows the recenter prompt. Thread-safe.
+    public var asksRecenter: Bool {
+        get { recenterLock.withLock { recenterAsked } }
+        set { recenterLock.withLock { recenterAsked = newValue } }
+    }
+    /// Timestamp when the recenter prompt became visible, used to ignore clicks during the hysteresis window.
+    private var recenterPromptShownAt: UInt64?
+    /// Hysteresis (nanoseconds) after opening the recenter prompt before a trackpad click confirms recentering.
+    var recenterHysteresis: UInt64 = 500_000_000
     /// Subtitle displayed next to the header (for example, app version and device model).
     public var caption = ""
     /// Optional footer hint explaining how to toggle the panel while streaming.
@@ -178,11 +211,34 @@ public final class Panel {
     private func layout() {
         let state = model.state
         igBeginPanel("OpenVRLink")
-        // The notes give way to a stream that is already under way or needs an answer.
+        // Release notes yield to an active stream or PIN prompt.
         if let notesHeading, state.phase == .choosing, !state.askingForPin {
             releaseNotes(notesHeading)
             igEnd()
             return
+        }
+        // Show the trackpad recenter prompt on first boot or when requested from the Input tab.
+        if asksRecenter, let motionSensor, (model.settings.sensorPlacement ?? motionSensor.usual) == .hand, !state.askingForPin {
+            let now = Uptime.nanoseconds
+            if let shownAt = recenterPromptShownAt {
+                if now &- shownAt < recenterHysteresis {
+                    _ = motionSensor.takeClick()
+                } else if motionSensor.takeClick() {
+                    motionSensor.recenter()
+                    asksRecenter = false
+                    recenterPromptShownAt = nil
+                }
+            } else {
+                recenterPromptShownAt = now
+                _ = motionSensor.takeClick()
+            }
+            if asksRecenter {
+                recenterPrompt()
+                igEnd()
+                return
+            }
+        } else {
+            recenterPromptShownAt = nil
         }
         igFontScale(1.5)
         igText("OpenVRLink")
@@ -210,6 +266,10 @@ public final class Panel {
             }
             if igBeginTabItem("Settings") {
                 settings()
+                igEndTabItem()
+            }
+            if let motionSensor, igBeginTabItem("Input") {
+                inputTab(motionSensor)
                 igEndTabItem()
             }
             if let quirks, igBeginTabItem("Quirks") {
@@ -243,6 +303,49 @@ public final class Panel {
         igSpacing()
         igCursorX((Float(width) - 260 * unit) / 2)
         if igButton("Dismiss", 260 * unit, 64 * unit) { notesHeading = nil }
+    }
+
+    private func recenterPrompt() {
+        igDummy(0, 110 * unit)
+        igFontScale(1.4)
+        centered("Recenter Trackpad")
+        igFontScale(1)
+        igSpacing()
+        igSpacing()
+        centered("Point the trackpad at the target and click", dim: true)
+        igDummy(0, 28 * unit)
+        // Let left-handed users switch hands with hand tracking before centering.
+        var settings = model.settings
+        let rowW = igTextWidth("Left hand") + igTextWidth("Right hand") + 2 * igFrameHeight() + 56 * unit
+        igCursorX((Float(width) - rowW) / 2)
+        if igRadio("Left hand", settings.sensorInLeftHand) {
+            settings.sensorInLeftHand = true
+            model.settings = settings
+        }
+        igSameLine(30 * unit)
+        if igRadio("Right hand", !settings.sensorInLeftHand) {
+            settings.sensorInLeftHand = false
+            model.settings = settings
+        }
+        igDummy(0, 24 * unit)
+        // Non-interactive two-circle target so only the trackpad click confirms recentering.
+        var targetX: Float = 0, targetY: Float = 0
+        igCursorScreenPos(&targetX, &targetY)
+        let outerR = 46 * unit, innerR = 17 * unit, dotR = 3.5 * unit
+        let cx = Float(width) * 0.5
+        let cy = targetY + outerR + 14 * unit
+        igDrawRectFilled(cx - outerR, cy - outerR, cx + outerR, cy + outerR, outerR, rgba(92, 148, 235, 32))
+        igDrawCircle(cx, cy, outerR, 3 * unit, rgba(105, 162, 245, 230))
+        igDrawCircle(cx, cy, innerR, 3 * unit, rgba(225, 238, 255, 245))
+        igDrawRectFilled(cx - dotR, cy - dotR, cx + dotR, cy + dotR, dotR, rgba(235, 244, 255, 255))
+        igDummy(0, outerR * 2 + 28 * unit)
+        igDummy(0, 16 * unit)
+        let skipW = 180 * unit, skipH = 54 * unit
+        igCursorX((Float(width) - skipW) / 2)
+        if igButton("Skip", skipW, skipH) {
+            asksRecenter = false
+            recenterPromptShownAt = nil
+        }
     }
 
     private func centered(_ text: String, dim: Bool = false) {
@@ -420,6 +523,188 @@ public final class Panel {
             model.settings = settings
         }
         igEndChild()
+    }
+
+    /// Renders trackpad controller emulation settings and the handheld puck zone diagram.
+    private func inputTab(_ sensor: MotionSensor) {
+        igBeginChild("input", 0, 0, false)
+        var settings = model.settings
+        let before = settings
+        let placed = settings.sensorPlacement ?? sensor.usual
+        let defaultRise = Settings().sensorPressRise
+        let inputDiffers = settings.sensorPlacement != nil || settings.sensorInLeftHand || settings.sensorPressRise != defaultRise
+
+        igSeparatorText("Controller emulation")
+        igSpacing()
+        if igRadio("No controller emulation", placed == .head) {
+            settings.sensorPlacement = sensor.usual == .head ? nil : .head
+        }
+        igSameLine(30 * unit)
+        if igRadio("Use puck trackpad as controller", placed == .hand) {
+            settings.sensorPlacement = sensor.usual == .hand ? nil : .hand
+        }
+
+        if placed == .hand {
+            igSpacing()
+            igSpacing()
+            let totalWidth = igAvailableWidth()
+            let availHeight = igAvailableHeight()
+            let diagramColumnWidth = 320 * unit
+            let leftWidth = max(460 * unit, totalWidth - diagramColumnWidth - 24 * unit)
+            let rowHeight = max(400 * unit, availHeight)
+
+            igBeginChild("input-controls", leftWidth, rowHeight, false)
+            igText("Hand")
+            igSameLine(20 * unit)
+            if igRadio("Left", settings.sensorInLeftHand) { settings.sensorInLeftHand = true }
+            igSameLine(24 * unit)
+            if igRadio("Right", !settings.sensorInLeftHand) { settings.sensorInLeftHand = false }
+            igSpacing()
+            igSpacing()
+            if igButton("Recenter pointer", 0, 0) { asksRecenter = true }
+            igSpacing()
+            let status = sensor.status()
+            if !status.isEmpty { igTextDim(status) }
+            igSpacing()
+            igSpacing()
+            var rise = settings.sensorPressRise
+            igNextItemWidth(min(400 * unit, max(200 * unit, leftWidth - 260 * unit)))
+            igPushID(2001)
+            if igSlider("Press sensitivity", &rise, Settings.sensorPressRiseRange.lowerBound,
+                        Settings.sensorPressRiseRange.upperBound, "%.2fx") {
+                settings.sensorPressRise = (rise * 20).rounded() / 20
+            }
+            igPopID()
+            igSpacing()
+            igSpacing()
+            igBeginDisabled(!inputDiffers)
+            if igButton("Reset to device defaults", 0, 0) {
+                settings.sensorPlacement = nil
+                settings.sensorInLeftHand = false
+                settings.sensorPressRise = defaultRise
+            }
+            igEndDisabled()
+            igEndChild()
+
+            igSameLine(24 * unit)
+            igBeginChild("input-diagram", diagramColumnWidth, rowHeight, false)
+            drawTrackpadDiagram(inLeftHand: settings.sensorInLeftHand)
+            igEndChild()
+        } else {
+            igSpacing()
+            igSpacing()
+            igBeginDisabled(!inputDiffers)
+            if igButton("Reset to device defaults", 0, 0) {
+                settings.sensorPlacement = nil
+                settings.sensorInLeftHand = false
+                settings.sensorPressRise = defaultRise
+            }
+            igEndDisabled()
+        }
+        if settings != before { model.settings = settings }
+        igEndChild()
+    }
+
+    private func rgba(_ r: UInt8, _ g: UInt8, _ b: UInt8, _ a: UInt8 = 255) -> UInt32 {
+        UInt32(r) | (UInt32(g) << 8) | (UInt32(b) << 16) | (UInt32(a) << 24)
+    }
+
+    /// Draws a proportional diagram of the handheld puck's touchpad zones and bottom light bar.
+    private func drawTrackpadDiagram(inLeftHand: Bool) {
+        var originX: Float = 0, originY: Float = 0
+        igCursorScreenPos(&originX, &originY)
+        let availW = igAvailableWidth()
+
+        // iPhone Pro non-Max proportions (~71.5 x 149.6 mm -> 1 : 2.09) with wider rounded corners.
+        let puckH = 382 * unit
+        let puckW = (puckH * (71.5 / 149.6)).rounded()
+        let cornerR = 34 * unit
+        // Offset horizontally to leave space for the Grip callout on whichever side it sits.
+        let puckX0 = originX + (availW - puckW) * 0.5 + (inLeftHand ? -20 * unit : 20 * unit)
+        let puckY0 = originY + 4 * unit
+        let puckX1 = puckX0 + puckW
+        let puckY1 = puckY0 + puckH
+
+        // Outer puck body and subtle bezel border.
+        igDrawRectFilled(puckX0, puckY0, puckX1, puckY1, cornerR, rgba(24, 27, 34))
+        igDrawRect(puckX0, puckY0, puckX1, puckY1, cornerR, 2 * unit, rgba(118, 130, 154, 210))
+
+        // Inner touchpad area inset from the chassis edge.
+        let bezel = 5 * unit
+        let padX0 = puckX0 + bezel, padY0 = puckY0 + bezel
+        let padX1 = puckX1 - bezel, padY1 = puckY1 - bezel
+        let padW = padX1 - padX0, padH = padY1 - padY0
+        let padR = cornerR - bezel
+
+        // Zone boundaries matching SensorPointer.
+        let gripW = padW * 0.10
+        let gripX0 = inLeftHand ? padX1 - gripW : padX0
+        let gripX1 = inLeftHand ? padX1 : padX0 + gripW
+        let mainX0 = inLeftHand ? padX0 : padX0 + gripW
+        let mainX1 = inLeftHand ? padX1 - gripW : padX1
+        let midX = padX0 + padW * 0.50
+        let topEndY = padY0 + padH / 3.0
+        let bottomStartY = padY0 + padH * 0.80
+
+        // Fill each zone clipped cleanly to the rounded touchpad silhouette.
+        igDrawRectFilledInRounded(gripX0, padY0, gripX1, padY1, padX0, padY0, padX1, padY1, padR, rgba(64, 152, 138, 105))
+        igDrawRectFilledInRounded(mainX0, padY0, midX, topEndY, padX0, padY0, padX1, padY1, padR, rgba(66, 114, 190, 105))
+        igDrawRectFilledInRounded(midX, padY0, mainX1, topEndY, padX0, padY0, padX1, padY1, padR, rgba(84, 102, 184, 80))
+        igDrawRectFilledInRounded(mainX0, topEndY, mainX1, bottomStartY, padX0, padY0, padX1, padY1, padR, rgba(50, 58, 74, 120))
+        igDrawRectFilledInRounded(mainX0, bottomStartY, mainX1, padY1, padX0, padY0, padX1, padY1, padR, rgba(94, 80, 138, 105))
+
+        // Zone dividers.
+        let lineColor = rgba(168, 180, 204, 145)
+        let lineWidth = 1.5 * unit
+        // Compute where the vertical grip divider meets the top and bottom corner arcs.
+        let dxFromCorner = padR - gripW
+        let gripArcInset = dxFromCorner > 0 ? padR - (padR * padR - dxFromCorner * dxFromCorner).squareRoot() : 0
+        let gripDivX = inLeftHand ? gripX0 : gripX1
+        igDrawLine(gripDivX, padY0 + gripArcInset, gripDivX, padY1 - gripArcInset, lineWidth, lineColor)
+        igDrawLine(mainX0, topEndY, mainX1, topEndY, lineWidth, lineColor)
+        igDrawLine(mainX0, bottomStartY, mainX1, bottomStartY, lineWidth, lineColor)
+        igDrawLine(midX, padY0, midX, topEndY, lineWidth, lineColor)
+
+        // Subtle thumbstick icon in the center zone.
+        let mainCenterX = (mainX0 + mainX1) * 0.5
+        let stickCenterY = (topEndY + bottomStartY) * 0.5 - 16 * unit
+        igDrawCircle(mainCenterX, stickCenterY, 22 * unit, 1.5 * unit, rgba(185, 198, 224, 120))
+        igDrawCircle(mainCenterX, stickCenterY, 7 * unit, 1.5 * unit, rgba(185, 198, 224, 165))
+
+        // Bottom 1-inch light bar (~35.5% of puck width, ~3 mm from the bottom edge).
+        let barW = puckW * (25.4 / 71.5)
+        let barH = 4 * unit
+        let barCenterY = puckY1 - puckH * (3.0 / 149.6) - barH * 0.5
+        let barX0 = (puckX0 + puckX1 - barW) * 0.5
+        let barX1 = barX0 + barW
+        igDrawRectFilled(barX0 - 3 * unit, barCenterY - barH, barX1 + 3 * unit, barCenterY + barH, barH, rgba(170, 210, 255, 55))
+        igDrawRectFilled(barX0, barCenterY - barH * 0.5, barX1, barCenterY + barH * 0.5, barH * 0.5, rgba(232, 244, 255, 235))
+
+        // Zone labels.
+        let labelColor = rgba(238, 242, 250, 245)
+        let subLabelColor = rgba(190, 200, 220, 220)
+        igDrawTextCentered((mainX0 + midX) * 0.5, (padY0 + topEndY) * 0.5, 0.92, labelColor, inLeftHand ? "Y" : "B")
+        igDrawTextCentered((midX + mainX1) * 0.5, (padY0 + topEndY) * 0.5, 0.92, labelColor, inLeftHand ? "X" : "A")
+        igDrawTextCentered(mainCenterX, stickCenterY + 36 * unit, 0.74, labelColor, "Stick")
+        igDrawTextCentered(mainCenterX, stickCenterY + 56 * unit, 0.62, subLabelColor, "Tap/Press: Trigger")
+        igDrawTextCentered(mainCenterX, (bottomStartY + barCenterY - barH) * 0.5, 0.74, labelColor, inLeftHand ? "Menu" : "Panel")
+
+        // External callout for the narrow edge Grip strip.
+        let calloutY = (topEndY + bottomStartY) * 0.5
+        let leaderColor = rgba(120, 205, 190, 210)
+        if inLeftHand {
+            let lineStart = (gripX0 + gripX1) * 0.5
+            let lineEnd = puckX1 + 14 * unit
+            igDrawLine(lineStart, calloutY, lineEnd, calloutY, 1.5 * unit, leaderColor)
+            igDrawTextLeft(lineEnd + 6 * unit, calloutY, 0.74, labelColor, "Grip")
+        } else {
+            let lineStart = (gripX0 + gripX1) * 0.5
+            let lineEnd = puckX0 - 14 * unit
+            igDrawLine(lineStart, calloutY, lineEnd, calloutY, 1.5 * unit, leaderColor)
+            igDrawTextRight(lineEnd - 6 * unit, calloutY, 0.74, labelColor, "Grip")
+        }
+
+        igDummy(availW, puckH + 8 * unit)
     }
 
     private func settings() {

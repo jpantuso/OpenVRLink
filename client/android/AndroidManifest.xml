@@ -27,6 +27,8 @@
     <!-- Required to acquire a low-latency WifiManager.WifiLock while streaming (including Quest's vendor Wi-Fi lock permission). -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Click feedback and host haptics on a handheld compute puck's own vibrator. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="com.oculus.permission.WIFI_LOCK" />
     <!-- Requested at runtime when starting a stream with "Send my microphone" enabled. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />

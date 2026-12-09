@@ -4,6 +4,7 @@
 
 #include "CImGui.h"
 #include "imgui.h"
+#include <cmath>
 
 static_assert(sizeof(IGVertex) == sizeof(ImDrawVert), "IGVertex must match ImDrawVert");
 static_assert(sizeof(ImDrawIdx) == sizeof(uint16_t), "ImDrawIdx must be 16-bit");
@@ -219,5 +220,106 @@ float igAvailableWidth(void) { return ImGui::GetContentRegionAvail().x; }
 float igAvailableHeight(void) { return ImGui::GetContentRegionAvail().y; }
 float igTextWidth(const char *text) { return ImGui::CalcTextSize(text).x; }
 float igFrameHeight(void) { return ImGui::GetFrameHeight(); }
+
+void igCursorScreenPos(float *x, float *y) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    if (x) *x = p.x;
+    if (y) *y = p.y;
+}
+
+void igDrawRectFilled(float x0, float y0, float x1, float y1, float rounding, uint32_t color) {
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), color, rounding);
+}
+
+void igDrawRect(float x0, float y0, float x1, float y1, float rounding, float thickness, uint32_t color) {
+    ImGui::GetWindowDrawList()->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), color, rounding, ImDrawFlags_None, thickness);
+}
+
+static int clipPolygonAxis(const ImVec2 *in, int inCount, ImVec2 *out, int axis, float bound, bool keepGreater) {
+    if (inCount < 3) return 0;
+    auto inside = [&](const ImVec2 &p) {
+        float v = axis == 0 ? p.x : p.y;
+        return keepGreater ? (v >= bound) : (v <= bound);
+    };
+    auto intersect = [&](const ImVec2 &a, const ImVec2 &b) {
+        float va = axis == 0 ? a.x : a.y;
+        float vb = axis == 0 ? b.x : b.y;
+        float denom = vb - va;
+        float t = denom != 0.0f ? (bound - va) / denom : 0.0f;
+        return ImVec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    };
+    int outCount = 0;
+    ImVec2 prev = in[inCount - 1];
+    bool prevIn = inside(prev);
+    for (int i = 0; i < inCount; i++) {
+        ImVec2 curr = in[i];
+        bool currIn = inside(curr);
+        if (currIn != prevIn && outCount < 128) out[outCount++] = intersect(prev, curr);
+        if (currIn && outCount < 128) out[outCount++] = curr;
+        prev = curr;
+        prevIn = currIn;
+    }
+    return outCount;
+}
+
+void igDrawRectFilledInRounded(float rx0, float ry0, float rx1, float ry1,
+                               float clipX0, float clipY0, float clipX1, float clipY1,
+                               float clipRounding, uint32_t color) {
+    float r = clipRounding;
+    float maxR = 0.5f * ((clipX1 - clipX0) < (clipY1 - clipY0) ? (clipX1 - clipX0) : (clipY1 - clipY0));
+    if (r > maxR) r = maxR;
+    if (r < 0.0f) r = 0.0f;
+
+    ImVec2 bufA[128], bufB[128];
+    int count = 0;
+    const int segs = 12;
+    const float halfPi = 1.57079632679f;
+    struct Corner { float cx, cy, start; } corners[4] = {
+        { clipX1 - r, clipY0 + r, -halfPi },
+        { clipX1 - r, clipY1 - r, 0.0f },
+        { clipX0 + r, clipY1 - r, halfPi },
+        { clipX0 + r, clipY0 + r, 2.0f * halfPi },
+    };
+    for (int c = 0; c < 4; c++) {
+        for (int s = 0; s <= segs; s++) {
+            float a = corners[c].start + halfPi * ((float)s / (float)segs);
+            bufA[count++] = ImVec2(corners[c].cx + cosf(a) * r, corners[c].cy + sinf(a) * r);
+        }
+    }
+    count = clipPolygonAxis(bufA, count, bufB, 0, rx0, true);
+    count = clipPolygonAxis(bufB, count, bufA, 0, rx1, false);
+    count = clipPolygonAxis(bufA, count, bufB, 1, ry0, true);
+    count = clipPolygonAxis(bufB, count, bufA, 1, ry1, false);
+    if (count >= 3) ImGui::GetWindowDrawList()->AddConvexPolyFilled(bufA, count, color);
+}
+
+void igDrawLine(float x0, float y0, float x1, float y1, float thickness, uint32_t color) {
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), color, thickness);
+}
+
+void igDrawCircle(float cx, float cy, float radius, float thickness, uint32_t color) {
+    ImGui::GetWindowDrawList()->AddCircle(ImVec2(cx, cy), radius, color, 32, thickness);
+}
+
+void igDrawTextCentered(float cx, float cy, float fontScale, uint32_t color, const char *text) {
+    ImFont *font = ImGui::GetFont();
+    float size = ImGui::GetFontSize() * fontScale;
+    ImVec2 measured = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    ImGui::GetWindowDrawList()->AddText(font, size, ImVec2(cx - measured.x * 0.5f, cy - measured.y * 0.5f), color, text);
+}
+
+void igDrawTextLeft(float leftX, float cy, float fontScale, uint32_t color, const char *text) {
+    ImFont *font = ImGui::GetFont();
+    float size = ImGui::GetFontSize() * fontScale;
+    ImVec2 measured = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    ImGui::GetWindowDrawList()->AddText(font, size, ImVec2(leftX, cy - measured.y * 0.5f), color, text);
+}
+
+void igDrawTextRight(float rightX, float cy, float fontScale, uint32_t color, const char *text) {
+    ImFont *font = ImGui::GetFont();
+    float size = ImGui::GetFontSize() * fontScale;
+    ImVec2 measured = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    ImGui::GetWindowDrawList()->AddText(font, size, ImVec2(rightX - measured.x, cy - measured.y * 0.5f), color, text);
+}
 
 }

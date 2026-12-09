@@ -193,5 +193,70 @@ final class PanelTests: XCTestCase {
         panel.update()
         save(panel.picture, as: "failed")
         XCTAssertEqual(stopped, 0)
+
+        // First-boot recenter prompt appears when asksRecenter is set and trackpad controller emulation is enabled.
+        var recentered = 0
+        var trackpadClicked = true // Stale click from before the prompt opens should be ignored.
+        panel.motionSensor = Panel.MotionSensor(usual: .hand, recenter: { recentered += 1 },
+                                                status: { "Using QTI Game Rotation Vector Non-Wakeup." },
+                                                takeClick: { defer { trackpadClicked = false }; return trackpadClicked })
+        panel.asksRecenter = true
+        panel.update()
+        XCTAssertTrue(panel.asksRecenter)
+        XCTAssertEqual(recentered, 0)
+        // A click during the hysteresis window is ignored so activating from the puck doesn't skip the prompt.
+        trackpadClicked = true
+        panel.update()
+        XCTAssertTrue(panel.asksRecenter)
+        XCTAssertEqual(recentered, 0)
+        save(panel.picture, as: "recenter-prompt")
+        // Selecting Left hand via hand tracking during the prompt updates handedness without dismissing it.
+        click(470, 316)
+        panel.update()
+        XCTAssertTrue(model.settings.sensorInLeftHand)
+        XCTAssertTrue(panel.asksRecenter)
+        // After the hysteresis window elapses, a trackpad click recenters and dismisses the prompt.
+        usleep(550_000)
+        trackpadClicked = true
+        panel.update()
+        XCTAssertEqual(recentered, 1)
+        XCTAssertFalse(panel.asksRecenter)
+
+        // Reset hand back to right for the Input tab flow.
+        model.settings.sensorInLeftHand = false
+        // The Input tab appears when a motion sensor is configured and only stores overrides from the device default.
+        panel.motionSensor = Panel.MotionSensor(usual: .head, recenter: { recentered += 1 },
+                                                status: { "Using QTI Game Rotation Vector Non-Wakeup." },
+                                                takeClick: { defer { trackpadClicked = false }; return trackpadClicked })
+        panel.update()
+        click(360, 108)
+        panel.update()
+        save(panel.picture, as: "input")
+        XCTAssertNil(model.settings.sensorPlacement)
+        click(460, 232)
+        panel.update()
+        save(panel.picture, as: "input-hand")
+        XCTAssertEqual(model.settings.sensorPlacement, .hand)
+        click(145, 326)
+        panel.update()
+        XCTAssertTrue(model.settings.sensorInLeftHand)
+        // Clicking "Recenter pointer" in Input opens the same recenter prompt screen with hysteresis.
+        click(150, 405)
+        panel.update()
+        XCTAssertTrue(panel.asksRecenter)
+        trackpadClicked = true
+        panel.update()
+        XCTAssertTrue(panel.asksRecenter)
+        XCTAssertEqual(recentered, 1)
+        usleep(550_000)
+        trackpadClicked = true
+        panel.update()
+        XCTAssertEqual(recentered, 2)
+        XCTAssertFalse(panel.asksRecenter)
+        // Resetting restores device defaults so sensorPlacement returns to nil and hand resets to right.
+        click(160, 655)
+        panel.update()
+        XCTAssertNil(model.settings.sensorPlacement)
+        XCTAssertFalse(model.settings.sensorInLeftHand)
     }
 }

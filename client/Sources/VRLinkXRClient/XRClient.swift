@@ -58,6 +58,10 @@ public struct XRPlatform {
     public var keepControllerModelsIn: String?
     /// `HeadsetQuirks.encodingGamma`.
     public var encodingGamma = true
+    /// Optional handheld motion-sensor controller provider (`XRInput.heldSensor`).
+    public var heldSensor: ((_ head: Pose, _ palms: [Vec3?], _ clicked: Bool) -> (side: Side, state: ControllerState)?)?
+    /// Plays a host haptic pulse on the handheld sensor's vibrator.
+    public var sensorHaptic: ((HapticPulse) -> Void)?
 
     public init(device: DeviceIdentity) {
         self.device = device
@@ -114,6 +118,8 @@ public final class XRClient<Graphics: XRGraphics, Decoder: StreamDecoder> where 
                                 quadDistance: platform.quadDistance, reuseFrames: platform.reuseFrames, log: log)
         if let offset = platform.gripOffset, !offset.isNone { display.input.gripOffsets = Side.allCases.map { offset.pose(for: $0) } }
         display.input.systemButton = platform.systemButton
+        display.input.heldSensor = platform.heldSensor
+        display.input.sensorHaptic = platform.sensorHaptic
         display.keepControllerModelsIn = platform.keepControllerModelsIn
         display.input.headVelocityFromPoses = platform.headVelocityFromPoses
         display.input.controllerVelocityFromPoses = platform.controllerVelocityFromPoses

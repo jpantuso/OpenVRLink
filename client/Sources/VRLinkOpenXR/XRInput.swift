@@ -122,6 +122,11 @@ public final class XRInput {
     /// the left controller menu button or left-hand menu gesture.
     public var systemButton: (() -> Bool)?
 
+    /// Optional non-OpenXR controller provider (`SensorPointer`), given the head pose in tracking space,
+    /// tracked left/right palm positions, and whether the runtime reports a mouse click. When it returns a
+    /// controller, it replaces hand tracking on that side unless an OpenXR controller is active there.
+    public var heldSensor: ((_ head: Pose, _ palms: [Vec3?], _ clicked: Bool) -> (side: Side, state: ControllerState)?)?
+
     /// Per-hand local grip pose offsets (`[left, right]`) used to align the headset's controller grip with Quest
     /// Touch (`HeadsetQuirks.gripOffset`). Configured before streaming starts.
     public var gripOffsets: [Pose]?
@@ -152,6 +157,16 @@ public final class XRInput {
     private var headSpace: XrSpace?
     /// Eye gaze pose action and action space when `XR_EXT_eye_gaze_interaction` is active.
     private var gazeAction: XrAction?
+    /// Primary click action from `XR_ANDROID_mouse_interaction` (used by Android XR for trackpad clicks).
+    private var mouseAction: XrAction?
+    private var mouseNoted = false
+    /// Side currently represented by `heldSensor` and latest mouse click state from `update`. Guarded by `lock`.
+    private var sensorSide: Side?, mouseDown = false
+    /// Plays a host haptic pulse on the handheld sensor's vibrator while it represents that side.
+    public var sensorHaptic: ((HapticPulse) -> Void)?
+    private var sensorMenuDown = false, panelAsked = false
+    /// Most recent tracked palm positions from `update`. Guarded by `lock`.
+    private var latestPalms: [Vec3?] = [nil, nil]
     private var gazeSpace: XrSpace?
     private var latestGaze: Vec3?
     private var gazeNoted = false
@@ -262,6 +277,34 @@ public final class XRInput {
             }
         }
 
+        if instance.extensions.contains("XR_ANDROID_mouse_interaction") {
+            var info = XrActionCreateInfo()
+            info.type = XR_TYPE_ACTION_CREATE_INFO
+            info.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT
+            fill(&info.actionName, with: "mouse_click")
+            fill(&info.localizedActionName, with: "Mouse click")
+            var action: XrAction?
+            if calls.createAction(actionSet, &info, &action).rawValue >= 0, let action,
+               let path = try? instance.path("/user/mouse/input/select/click"),
+               let profile = try? instance.path("/interaction_profiles/android/mouse_interaction_android") {
+                var binding = XrActionSuggestedBinding(action: action, binding: path)
+                var suggestion = XrInteractionProfileSuggestedBinding()
+                suggestion.type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING
+                suggestion.interactionProfile = profile
+                suggestion.countSuggestedBindings = 1
+                let result = withUnsafePointer(to: &binding) { one -> XrResult in
+                    suggestion.suggestedBindings = one
+                    return calls.suggestInteractionProfileBindings(instance.handle, &suggestion)
+                }
+                if result.rawValue >= 0 {
+                    mouseAction = action
+                } else {
+                    log("openxr: mouse click not offered (\(XRFailure.name(of: result)))")
+                }
+            }
+        }
+        log("openxr: mouse click \(mouseAction != nil ? "available" : "not available")")
+
         var attach = XrSessionActionSetsAttachInfo()
         attach.type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO
         try withUnsafePointer(to: actionSet) { set in
@@ -329,15 +372,45 @@ public final class XRInput {
         return latestHead
     }
 
+    /// Routes a handheld sensor's menu button based on which hand holds it. SteamVR only exposes a menu button
+    /// on the left controller, so pressing it in the right hand toggles the panel (`takePanelAsk`) instead.
+    private func menuSorted(_ state: ControllerState, on side: Side) -> ControllerState {
+        var state = state
+        let down = state.menuButton
+        state.menuButton = side == .left && (down || systemButton?() == true)
+        lock.lock()
+        if side == .right, down, !sensorMenuDown { panelAsked = true }
+        sensorMenuDown = down
+        lock.unlock()
+        return state
+    }
+
+    /// Returns and clears whether the right-hand sensor's menu/panel button was pressed since the last check.
+    func takePanelAsk() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let asked = panelAsked
+        panelAsked = false
+        return asked
+    }
+
     /// Returns `[left, right]` inputs for `StreamingSession.handsProvider`, preferring an active controller
     /// over hand-joint tracking on each side.
     public func hands() -> [HandInput?] {
         lock.lock()
-        defer { lock.unlock() }
-        return latestHands
+        var hands = latestHands
+        let side = sensorSide, head = latestHead, clicked = mouseDown, palms = latestPalms
+        lock.unlock()
+        // Re-sample the handheld sensor here because `hands()` runs at the host pose rate and OpenXR does not
+        // predict non-OpenXR sensor poses ahead of time.
+        if let side, let head, var sensed = heldSensor?(head.pose, palms, clicked), sensed.side == side {
+            sensed.state = menuSorted(sensed.state, on: side)
+            hands[side.rawValue] = .controller(sensed.state)
+        }
+        return hands
     }
 
-    /// Returns `[left, right]` pointer rays in tracking space, or `nil` for inactive hands/controllers.
+    /// Returns pointer rays in tracking space (`[left, right]`, plus the handheld sensor ray if active).
     public func pointers() -> [Pointer?] {
         lock.lock()
         defer { lock.unlock() }
@@ -345,6 +418,14 @@ public final class XRInput {
     }
 
     public func vibrate(_ pulse: HapticPulse) {
+        // Route haptics to the handheld device's vibrator when the sensor is active on that side.
+        lock.lock()
+        let sensed = sensorSide == pulse.side
+        lock.unlock()
+        if sensed, let sensorHaptic {
+            sensorHaptic(pulse)
+            return
+        }
         guard let action = actions[.haptic] else { return }
         var target = XrHapticActionInfo()
         target.type = XR_TYPE_HAPTIC_ACTION_INFO
@@ -521,11 +602,35 @@ public final class XRInput {
             _ = calls.syncActions(session, &sync)
         }
         let head = locate(headSpace, in: base, at: time, velocityFromPoses: headVelocityFromPoses)
-        let hands = Side.allCases.map { side -> HandInput? in
-            if let held = controller(side, in: base, at: time) { return .controller(held) }
-            return hand(side, in: base, at: time).map { .hand($0) }
+        var clicked = false
+        if let mouseAction {
+            var which = XrActionStateGetInfo()
+            which.type = XR_TYPE_ACTION_STATE_GET_INFO
+            which.action = mouseAction
+            var state = XrActionStateBoolean()
+            state.type = XR_TYPE_ACTION_STATE_BOOLEAN
+            if calls.getActionStateBoolean(session, &which, &state).rawValue >= 0, state.isActive != 0 {
+                clicked = state.currentState != 0
+                if !mouseNoted {
+                    mouseNoted = true
+                    log("openxr: mouse click is active")
+                }
+            }
         }
-        let pointers = Side.allCases.map { side -> Pointer? in
+        // Locate both hands up front when using a handheld sensor so it can anchor to the tracked palm.
+        let tracked: [TrackedHand?] = heldSensor == nil ? [nil, nil] : Side.allCases.map { hand($0, in: base, at: time) }
+        let palms = tracked.map { $0?.joints.first?.position }
+        var sensed = head.flatMap { heldSensor?($0.pose, palms, clicked) }
+        if let found = sensed { sensed?.state = menuSorted(found.state, on: found.side) }
+        let hands = Side.allCases.map { side -> HandInput? in
+            if let held = controller(side, in: base, at: time) {
+                if sensed?.side == side { sensed = nil }
+                return .controller(held)
+            }
+            if let sensed, sensed.side == side { return .controller(sensed.state) }
+            return (heldSensor == nil ? hand(side, in: base, at: time) : tracked[side.rawValue]).map { .hand($0) }
+        }
+        var pointers = Side.allCases.map { side -> Pointer? in
             var which = XrActionStateGetInfo()
             which.type = XR_TYPE_ACTION_STATE_GET_INFO
             which.action = actions[.point]
@@ -537,7 +642,15 @@ public final class XRInput {
                 return Pointer(ray: ray.pose, press: amount(.press, side))
             }
             // Fall back to joint-derived ray and pinch tracking on runtimes without XR_EXT_hand_interaction.
-            guard case .hand(let tracked)? = hands[side.rawValue], let head else { return nil }
+            // Keep the hand's own pointer active alongside a handheld sensor so the user can still interact with
+            // the panel if the sensor starts out pointing away.
+            var pointing: TrackedHand?
+            if case .hand(let found)? = hands[side.rawValue] {
+                pointing = found
+            } else if sensed?.side == side {
+                pointing = tracked[side.rawValue]
+            }
+            guard let tracked = pointing, let head else { return nil }
             let found = handPointers[side.rawValue].point(tracked, side: side, head: head.pose,
                                                           seconds: Double(Uptime.nanoseconds) / 1e9)
             if !pointsFromJoints[side.rawValue] {
@@ -546,6 +659,7 @@ public final class XRInput {
             }
             return Pointer(ray: found.ray, press: found.pressed ? 1 : 0)
         }
+        if let sensed { pointers.append(Pointer(ray: sensed.state.aim ?? sensed.state.grip.pose, press: sensed.state.trigger)) }
         // Sample eye gaze in head space and project a fixation point along the gaze ray.
         var gaze: Vec3?
         if let gazeAction, let headSpace, samplesGaze {
@@ -568,6 +682,9 @@ public final class XRInput {
         latestHead = head
         latestHands = hands
         latestPointers = pointers
+        sensorSide = sensed?.side
+        latestPalms = palms
+        mouseDown = clicked
         lock.unlock()
     }
 
