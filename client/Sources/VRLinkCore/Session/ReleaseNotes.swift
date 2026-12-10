@@ -23,22 +23,14 @@ public enum ReleaseNotes {
     // TODO: Remove these changes before App Store
 
     static let changes = [
+        Note("Added support for controller emulation using XREAL Aura puck and trackpad", only: .android),
+        Note("(Bugfix) Fixed both eyes rendering the same viewpoint when headset reconnects after taking it off mid-session"),
         Note("Reduced GPU memory bandwidth and per-frame overhead in Metal and Vulkan renderers"),
         Note("Optimized depth estimation, mesh generation, and in-headset panel rasterization"),
         Note("Optimized packet parsing, FEC, audio buffering, and bitstream scanning hot paths"),
         Note("Fixed connection lifecycle and network-switching race conditions"),
         Note("Improved network socket reliability, cancellation, and recovery from stalled connections"),
         Note("Hardened packet and stream parsing against malformed or truncated network data"),
-        Note("(Hotfix) Added support for 2x2 atlases used on some AMD GPUs"),
-        Note("Added support for OpenXR/Android. Currently support has been tested on Quest Pro, Play for Dream MR, and Galaxy XR.", only: .android),
-        Note("Improved Metal renderer; higher framerate selections now work as expected most of the time", only: .visionOS),
-        Note("Added support for SteamVR's built-in chroma keying and Room View passthrough"),
-        Note("Fixed color accuracy on SteamVR streams"),
-        Note("Improved automatic reconnection when a stream drops"),
-        Note("Added network hot-swapping between Wi-Fi and wired connections (stream may hitch briefly when switching, however)"),
-        Note("Added a button to reset settings to defaults"),
-        Note("(Extension) Added support for Galaxy XR controller models", only: .android),
-        Note("(Extension) Added support for Play for Dream MR controller models", only: .android),
     ]
 
     static let knownIssues = [
