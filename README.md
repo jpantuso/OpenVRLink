@@ -1,8 +1,10 @@
 # OpenVRLink
 
-[Join the Testflight!](https://testflight.apple.com/join/VpfAxE6A)
+## [Latest Android and PC companion Releases](https://github.com/shinyquagsire23/OpenVRLink/releases) | [Report a crash, bug, or suggestion](https://github.com/shinyquagsire23/OpenVRLink/issues)
 
-An open-source client compatible with Valve's Steam VR Link (and WiVRn) pairing and streaming protocol, written in Swift for visionOS (and eventually other platforms).
+[Join the visionOS Testflight!](https://testflight.apple.com/join/VpfAxE6A)
+
+An open-source client compatible with Valve's Steam VR Link (and WiVRn) pairing and streaming protocol, written in Swift for visionOS and Android OpenXR headsets.
 
 ## Added features
 
@@ -17,9 +19,16 @@ An open-source client compatible with Valve's Steam VR Link (and WiVRn) pairing 
 
 ## Building
 
+**visionOS**:
 ```
 cd client/visionOS
 ./run.sh
+```
+
+**Android**:
+```
+cd client/android
+./build.sh --install
 ```
 
 ## Components
